@@ -86,7 +86,7 @@ The project also includes a React-based dashboard, **KESTREL Flight Deck**, whic
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/KESTREL.git
+git clone https://github.com/Arindam-18s/KESTREL.git
 cd KESTREL
 ```
 
