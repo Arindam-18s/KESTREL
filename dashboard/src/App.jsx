@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Activity, Box, Cpu, MemoryStick, Network, Plus,
   Search, Settings, Terminal, Play, Square,
@@ -12,6 +12,35 @@ const initialContainers = [
   { id: "kst-002", name: "api-server", image: "node:22-alpine", status: "Running", cpu: "24.8%", memory: "142 MB", limit: "512 MB", color: "purple" },
   { id: "kst-003", name: "worker-service", image: "busybox:latest", status: "Stopped", cpu: "0%", memory: "0 MB", limit: "128 MB", color: "orange" },
 ];
+
+function BackendStatus() {
+  const [online, setOnline] = useState(false);
+
+  useEffect(() => {
+    const checkBackend = async () => {
+      try {
+        const response = await fetch("/api/health");
+        const data = await response.json();
+
+        setOnline(data.status === "online" && data.runtime);
+      } catch {
+        setOnline(false);
+      }
+    };
+
+    checkBackend();
+
+    const interval = setInterval(checkBackend, 5000);
+    return () => clearInterval(interval);
+  }, []);
+
+  return (
+    <div className={`backend-status ${online ? "online" : "offline"}`}>
+      <span className="status-dot" />
+      {online ? "Runtime Connected" : "Runtime Offline"}
+    </div>
+  );
+}
 
 function App() {
   const [containers, setContainers] = useState(initialContainers);
@@ -82,6 +111,7 @@ function App() {
         </nav>
 
         <div className="header-right">
+          <BackendStatus />
           <span className="connection"><i/> ENGINE ONLINE</span>
           <button className="settings-button" onClick={() => setPage("Settings")}>
             <Settings size={18}/>

@@ -202,3 +202,37 @@ button { cursor: pointer; }
 @media(max-width: 400px) {
   .form-fields { grid-template-columns: 1fr; }
 }
+
+.backend-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 9px 14px;
+  border-radius: 30px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.backend-status.online {
+  color: #b7f774;
+}
+
+.backend-status.online .status-dot {
+  background: #b7f774;
+  box-shadow: 0 0 10px #b7f774;
+}
+
+.backend-status.offline {
+  color: #ff7777;
+}
+
+.backend-status.offline .status-dot {
+  background: #ff7777;
+}
