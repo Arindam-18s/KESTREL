@@ -9,6 +9,24 @@ const card = {
   fontFamily: "system-ui, sans-serif"
 };
 
+const button = {
+  background: "#b8d94b",
+  color: "#101d20",
+  border: "none",
+  borderRadius: 8,
+  padding: "6px 12px",
+  fontWeight: 600,
+  cursor: "pointer",
+  marginRight: 8
+};
+
+const buttonGhost = {
+  ...button,
+  background: "transparent",
+  color: "#b8d94b",
+  border: "1px solid #b8d94b"
+};
+
 function formatBytes(bytes) {
   if (bytes == null) return "—";
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
@@ -75,9 +93,103 @@ function Sparkline({ values, max }) {
   );
 }
 
+function ContainerCard({ w, onChanged }) {
+  const [message, setMessage] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  async function rightSize() {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch(`/api/workloads/${w.id}/right-size`, { method: "POST" });
+      const data = await res.json();
+      if (!data.success) {
+        setMessage(data.error);
+      } else {
+        setMessage(
+          `Memory ${data.before.memory} → ${data.after.memory}, CPU ${data.before.cpu}% → ${data.after.cpu}%`
+        );
+        onChanged();
+      }
+    } catch {
+      setMessage("Request failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function setLimit(body) {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch(`/api/workloads/${w.id}/limits`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      if (!data.success) setMessage(data.error);
+      else onChanged();
+    } catch {
+      setMessage("Request failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div style={card}>
+      <strong>{w.name}</strong>{" "}
+      <span style={{ opacity: 0.6 }}>({w.profile})</span>
+
+      <div style={{ marginTop: 14 }}>
+        <Meter
+          label="CPU"
+          value={w.stats?.cpuPercent}
+          max={w.stats?.cpuLimitPercent}
+          format={formatPercent}
+        />
+        <Meter
+          label="Memory"
+          value={w.stats?.memoryBytes}
+          max={w.stats?.memoryLimitBytes}
+          format={formatBytes}
+        />
+      </div>
+
+      <div style={{ fontSize: 13, marginBottom: 8 }}>
+        Processes: {w.stats?.pids ?? "—"} / {w.stats?.pidsLimit ?? w.pids}
+      </div>
+
+      <Sparkline values={w.history.map((h) => h.cpu)} max={w.stats?.cpuLimitPercent} />
+
+      <div style={{ marginTop: 14, display: "flex", flexWrap: "wrap", gap: 8 }}>
+        <button style={buttonGhost} disabled={busy} onClick={() => setLimit({ memory: "32M" })}>
+          Mem 32M
+        </button>
+        <button style={buttonGhost} disabled={busy} onClick={() => setLimit({ memory: "128M" })}>
+          Mem 128M
+        </button>
+        <button style={buttonGhost} disabled={busy} onClick={() => setLimit({ cpu: 10 })}>
+          CPU 10%
+        </button>
+        <button style={buttonGhost} disabled={busy} onClick={() => setLimit({ cpu: 50 })}>
+          CPU 50%
+        </button>
+        <button style={button} disabled={busy} onClick={rightSize}>
+          Right-size
+        </button>
+      </div>
+
+      {message && <p style={{ fontSize: 13, marginTop: 10, color: "#b8d94b" }}>{message}</p>}
+    </div>
+  );
+}
+
 export default function Monitor() {
   const [workloads, setWorkloads] = useState([]);
   const [error, setError] = useState(null);
+  const [tick, setTick] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -102,7 +214,7 @@ export default function Monitor() {
       active = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [tick]);
 
   const running = workloads.filter((w) => w.status === "running");
 
@@ -124,34 +236,7 @@ export default function Monitor() {
         }}
       >
         {running.map((w) => (
-          <div key={w.id} style={card}>
-            <strong>{w.name}</strong>{" "}
-            <span style={{ opacity: 0.6 }}>({w.profile})</span>
-
-            <div style={{ marginTop: 14 }}>
-              <Meter
-                label="CPU"
-                value={w.stats?.cpuPercent}
-                max={w.stats?.cpuLimitPercent}
-                format={formatPercent}
-              />
-              <Meter
-                label="Memory"
-                value={w.stats?.memoryBytes}
-                max={w.stats?.memoryLimitBytes}
-                format={formatBytes}
-              />
-            </div>
-
-            <div style={{ fontSize: 13, marginBottom: 8 }}>
-              Processes: {w.stats?.pids ?? "—"} / {w.stats?.pidsLimit ?? w.pids}
-            </div>
-
-            <Sparkline
-              values={w.history.map((h) => h.cpu)}
-              max={w.stats?.cpuLimitPercent}
-            />
-          </div>
+          <ContainerCard key={w.id} w={w} onChanged={() => setTick((t) => t + 1)} />
         ))}
       </div>
     </section>

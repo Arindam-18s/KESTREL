@@ -14,6 +14,9 @@ const RUNTIME = path.join(ROOT, "build/kestrel");
 const ROOTFS = path.join(ROOT, "rootfs");
 const CGROUP_BASE = "/sys/fs/cgroup";
 const HISTORY_LENGTH = 60;
+const HEADROOM = 1.2;          // 20% above measured peak
+const MIN_MEMORY = 8 * 1024 * 1024;  // never go below 8 MB
+const MIN_CPU = 5;             // never go below 5%
 
 const workloads = new Map();
 
@@ -49,7 +52,11 @@ const profiles = {
   }
 };
 
-/* ---------- cgroup readers ---------- */
+/* ---------- cgroup helpers ---------- */
+
+function cgroupDir(workload) {
+  return path.join(CGROUP_BASE, `kestrel-${workload.pid}`);
+}
 
 function readCgroupFile(filePath) {
   try {
@@ -66,8 +73,11 @@ function readNumber(filePath) {
   return Number.isFinite(n) ? n : null;
 }
 
-function readCgroupSnapshot(runtimePid) {
-  const dir = path.join(CGROUP_BASE, `kestrel-${runtimePid}`);
+function writeCgroupFile(filePath, value) {
+  fs.writeFileSync(filePath, String(value));
+}
+
+function readCgroupSnapshot(dir) {
   if (!fs.existsSync(dir)) return null;
 
   const cpuStat = readCgroupFile(path.join(dir, "cpu.stat")) ?? "";
@@ -92,10 +102,9 @@ function readCgroupSnapshot(runtimePid) {
 const round = (n) => Math.round(n * 10) / 10;
 
 function sampleWorkload(workload) {
-  const snap = readCgroupSnapshot(workload.pid);
+  const snap = readCgroupSnapshot(cgroupDir(workload));
   if (!snap) return;
 
-  // CPU % is the change in used CPU time divided by the change in wall time.
   let cpuPercent = 0;
   const prev = workload.lastSnapshot;
   if (prev && snap.cpuUsageUs != null && prev.cpuUsageUs != null) {
@@ -135,10 +144,53 @@ function refreshWorkloads() {
   }
 }
 
-// Internal bookkeeping (lastSnapshot) is not sent to the dashboard.
 function publicWorkload(w) {
   const { lastSnapshot, ...rest } = w;
   return rest;
+}
+
+/* ---------- limit changes ---------- */
+
+// Applies new limits to a live container. Memory is lowered in two steps:
+// memory.high first (the kernel slows and reclaims), then memory.max.
+function applyLimits(workload, { memoryBytes, cpuPercent }) {
+  const dir = cgroupDir(workload);
+  if (!fs.existsSync(dir)) {
+    throw new Error("Container cgroup not found");
+  }
+
+  if (memoryBytes != null) {
+    writeCgroupFile(path.join(dir, "memory.high"), Math.floor(memoryBytes * 0.9));
+    writeCgroupFile(path.join(dir, "memory.max"), Math.floor(memoryBytes));
+    workload.memory = formatMemory(memoryBytes);
+  }
+
+  if (cpuPercent != null) {
+    const quota = Math.round(cpuPercent * 1000);
+    writeCgroupFile(path.join(dir, "cpu.max"), `${quota} 100000`);
+    workload.cpu = cpuPercent;
+  }
+}
+
+function formatMemory(bytes) {
+  if (bytes >= 1024 ** 3) return `${Math.round(bytes / 1024 ** 3)}G`;
+  return `${Math.round(bytes / 1024 ** 2)}M`;
+}
+
+// Looks at recent usage and returns the smallest limits that still leave headroom.
+function computeRightSize(workload) {
+  const h = workload.history;
+  if (h.length < 5) {
+    throw new Error("Not enough samples yet. Wait a few seconds and try again.");
+  }
+
+  const peakCpu = Math.max(...h.map((x) => x.cpu));
+  const peakMemory = Math.max(...h.map((x) => x.memory ?? 0));
+
+  return {
+    memoryBytes: Math.max(MIN_MEMORY, Math.ceil(peakMemory * HEADROOM)),
+    cpuPercent: Math.max(MIN_CPU, Math.ceil(peakCpu * HEADROOM))
+  };
 }
 
 /* ---------- API ---------- */
@@ -245,6 +297,77 @@ app.post("/api/workloads", (req, res) => {
   });
 });
 
+// Change limits on a running container.
+// Body: { memory: "96M", cpu: 30 }  (either or both)
+app.patch("/api/workloads/:id/limits", (req, res) => {
+  const workload = workloads.get(req.params.id);
+  if (!workload) {
+    return res.status(404).json({ success: false, error: "Workload not found" });
+  }
+  if (workload.status !== "running") {
+    return res.status(409).json({ success: false, error: "Workload is not running" });
+  }
+
+  const { memory, cpu } = req.body;
+  const update = {};
+
+  try {
+    if (memory != null) {
+      const bytes = parseMemoryString(memory);
+      if (!bytes) {
+        return res.status(400).json({ success: false, error: "Invalid memory value, e.g. 96M" });
+      }
+      update.memoryBytes = bytes;
+    }
+
+    if (cpu != null) {
+      const percent = Number(cpu);
+      if (!Number.isFinite(percent) || percent < 1 || percent > 1000) {
+        return res.status(400).json({ success: false, error: "CPU must be between 1 and 1000" });
+      }
+      update.cpuPercent = percent;
+    }
+
+    applyLimits(workload, update);
+    res.json({ success: true, workload: publicWorkload(workload) });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Set each limit to measured peak plus headroom, then apply it.
+app.post("/api/workloads/:id/right-size", (req, res) => {
+  const workload = workloads.get(req.params.id);
+  if (!workload) {
+    return res.status(404).json({ success: false, error: "Workload not found" });
+  }
+  if (workload.status !== "running") {
+    return res.status(409).json({ success: false, error: "Workload is not running" });
+  }
+
+  const before = {
+    memory: workload.memory,
+    cpu: workload.cpu
+  };
+
+  try {
+    const suggested = computeRightSize(workload);
+    applyLimits(workload, suggested);
+
+    res.json({
+      success: true,
+      before,
+      after: {
+        memory: workload.memory,
+        cpu: workload.cpu
+      },
+      workload: publicWorkload(workload)
+    });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
 app.post("/api/workloads/:id/stop", (req, res) => {
   const workload = workloads.get(req.params.id);
 
@@ -277,6 +400,17 @@ app.post("/api/workloads/:id/stop", (req, res) => {
     });
   }
 });
+
+// "512M", "1G", "96M" -> bytes
+function parseMemoryString(value) {
+  const match = String(value).trim().match(/^(\d+)\s*([KMG]?)$/i);
+  if (!match) return null;
+  const n = Number(match[1]);
+  const unit = match[2].toUpperCase();
+  const multiplier = unit === "G" ? 1024 ** 3 : unit === "M" ? 1024 ** 2 : unit === "K" ? 1024 : 1;
+  const bytes = n * multiplier;
+  return bytes >= MIN_MEMORY ? bytes : null;
+}
 
 app.listen(PORT, "127.0.0.1", () => {
   console.log(`KESTREL API: http://127.0.0.1:${PORT}`);
