@@ -280,7 +280,7 @@ int container_main(void *arg) {
 int main(int argc, char *argv[]) {
     if (argc < 3 || strcmp(argv[1], "run") != 0) {
         fprintf(stderr,
-            "Usage: kestrel run [--memory SIZE] [--cpu PERCENT] [--pids COUNT] <command>\n");
+            "Usage: kestrel run [--memory SIZE] [--cpu PERCENT] [--pids COUNT] [--network host] <command>\n");
         return 1;
     }
 
@@ -289,6 +289,7 @@ int main(int argc, char *argv[]) {
     int cpu_limit = 50;
     int pids_limit = 32;
     int command_index = 2;
+    int host_network = 0;
 
     /* Parse command-line options */
     while (command_index < argc) {
@@ -335,6 +336,18 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
             pids_limit = (int)value;
+        }else if (strcmp(argv[command_index], "--network") == 0) {
+            if (++command_index >= argc) {
+                fprintf(stderr, "Missing network mode\n");
+                return 1;
+            }
+
+            if (strcmp(argv[command_index], "host") == 0) {
+                host_network = 1;
+            } else {
+                fprintf(stderr, "Supported network mode: host\n");
+                return 1;
+            }
         }
         else {
             break;
@@ -388,7 +401,8 @@ int main(int argc, char *argv[]) {
     pid_t pid = clone(
         container_main,
         stack + STACK_SIZE,
-        CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWNET | SIGCHLD,
+        CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS |
+        (host_network ? 0 : CLONE_NEWNET) | SIGCHLD,
         &args
     );
     if (pid == -1) {
