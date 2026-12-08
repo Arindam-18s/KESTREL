@@ -149,6 +149,17 @@ struct container_args {
     int gate_fd;
 };
 
+/* PID of the container's init process, used by the signal handler */
+static volatile pid_t child_pid = -1;
+
+/* On SIGTERM or SIGINT, kill the container. SIGKILL is used because
+   PID 1 inside a PID namespace ignores signals it has no handler for. */
+static void forward_kill(int sig) {
+    (void)sig;
+    if (child_pid > 0)
+        kill(child_pid, SIGKILL);
+}
+
 /* Write to a cgroup control file */
 int write_file(const char *path, const char *value) {
     int fd = open(path, O_WRONLY);
@@ -336,7 +347,8 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
             pids_limit = (int)value;
-        }else if (strcmp(argv[command_index], "--network") == 0) {
+        }
+        else if (strcmp(argv[command_index], "--network") == 0) {
             if (++command_index >= argc) {
                 fprintf(stderr, "Missing network mode\n");
                 return 1;
@@ -394,6 +406,15 @@ int main(int argc, char *argv[]) {
         rmdir(cgroup_path);
         return 1;
     }
+
+    /* Stop handler: SIGTERM/SIGINT from the backend or Ctrl+C kill the container */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = forward_kill;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
     printf("KESTREL: Starting container...\n");
     fflush(stdout);
 
@@ -413,10 +434,11 @@ int main(int argc, char *argv[]) {
         rmdir(cgroup_path);
         return 1;
     }
+    child_pid = pid;
     close(gate[0]);
 
     /* Attach child to cgroup */
-    char cgroup_file[256];
+    char cgroup_file[512];
     char pid_string[32];
     snprintf(cgroup_file, sizeof(cgroup_file),
              "%s/cgroup.procs", cgroup_path);
@@ -443,14 +465,18 @@ int main(int argc, char *argv[]) {
     }
     close(gate[1]);
 
-    /* Wait for container */
-    int status;
-    if (waitpid(pid, &status, 0) == -1) {
-        perror("waitpid");
-        status = 1;
+    /* Wait for container. Retry if a signal interrupts waitpid. */
+    int status = 0;
+    while (waitpid(pid, &status, 0) == -1) {
+        if (errno != EINTR) {
+            perror("waitpid");
+            status = 1;
+            break;
+        }
     }
 
-    /* Cleanup */
+    /* Cleanup: the container is dead now, so its cgroup can be removed */
+    child_pid = -1;
     printf("KESTREL: Cleaning up...\n");
     rmdir(cgroup_path);
     free(stack);
