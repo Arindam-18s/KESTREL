@@ -1,3 +1,5 @@
 build/
 backend/node_modules/
 dashboard/node_modules/
+images/
+containers/

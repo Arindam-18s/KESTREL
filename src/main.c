@@ -147,6 +147,7 @@
 struct container_args {
     char **command;
     int gate_fd;
+    char *rootfs;
 };
 
 /* PID of the container's init process, used by the signal handler */
@@ -265,7 +266,7 @@ int container_main(void *arg) {
     }
 
     /* Change root filesystem */
-    if (chroot(ROOTFS) == -1) {
+    if (chroot(args->rootfs) == -1) {
         perror("chroot");
         return 1;
     }
@@ -301,6 +302,7 @@ int main(int argc, char *argv[]) {
     int pids_limit = 32;
     int command_index = 2;
     int host_network = 0;
+    char *rootfs = ROOTFS;
 
     /* Parse command-line options */
     while (command_index < argc) {
@@ -361,6 +363,13 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
         }
+        else if (strcmp(argv[command_index], "--rootfs") == 0) {
+            if (++command_index >= argc) {
+                fprintf(stderr, "Missing rootfs path\n");
+                return 1;
+            }
+            rootfs = argv[command_index];
+        }
         else {
             break;
         }
@@ -394,7 +403,8 @@ int main(int argc, char *argv[]) {
     }
     struct container_args args = {
         .command = &argv[command_index],
-        .gate_fd = gate[0]
+        .gate_fd = gate[0],
+        .rootfs = rootfs
     };
 
     /* Allocate child stack */

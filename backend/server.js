@@ -44,6 +44,26 @@ const profiles = {
     command: ["/bin/busybox", "httpd", "-f", "-p", "8080", "-h", "/www"]
   },
 
+  "python-app": {
+    memory: "128M",
+    cpu: 50,
+    pids: 32,
+    network: "host",
+    port: 8000,
+    rootfs: path.join(ROOT, "images/python/rootfs"),
+    command: ["/usr/local/bin/python3", "-m", "http.server", "8000", "--directory", "/www"]
+  },
+
+  "node-app": {
+    memory: "256M",
+    cpu: 50,
+    pids: 32,
+    network: "host",
+    port: 3000,
+    rootfs: path.join(ROOT, "images/node/rootfs"),
+    command: ["/usr/local/bin/node", "-e", "require('http').createServer((q,s)=>s.end('Hello from KESTREL Node')).listen(3000,'0.0.0.0')"]
+  },
+
   "cpu-burner": {
     memory: "64M",
     cpu: 50,
@@ -247,6 +267,7 @@ app.post("/api/workloads", (req, res) => {
     "--memory", config.memory,
     "--cpu", String(config.cpu),
     "--pids", String(config.pids),
+    ...(config.rootfs ? ["--rootfs", config.rootfs] : []),
     ...(config.network === "host" ? ["--network", "host"] : []),
     ...config.command
   ];
