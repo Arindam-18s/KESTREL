@@ -13,6 +13,8 @@ const ROOT = path.resolve("..");
 const RUNTIME = path.join(ROOT, "build/kestrel");
 const ROOTFS = path.join(ROOT, "rootfs");
 const CGROUP_BASE = "/sys/fs/cgroup";
+const CONTAINERS = path.join(ROOT, "containers");
+fs.mkdirSync(CONTAINERS, { recursive: true });
 const HISTORY_LENGTH = 60;
 const HEADROOM = 1.2;          // 20% above measured peak
 const MIN_MEMORY = 8 * 1024 * 1024;  // never go below 8 MB
@@ -261,13 +263,15 @@ app.post("/api/workloads", (req, res) => {
   }
 
   const id = randomUUID();
+  const overlayDir = path.join(CONTAINERS, id);
+  fs.mkdirSync(overlayDir, { recursive: true });
 
   const args = [
     "run",
     "--memory", config.memory,
     "--cpu", String(config.cpu),
     "--pids", String(config.pids),
-    ...(config.rootfs ? ["--rootfs", config.rootfs] : []),
+    ...(config.rootfs ? ["--rootfs", config.rootfs, "--overlay", overlayDir] : []),
     ...(config.network === "host" ? ["--network", "host"] : []),
     ...config.command
   ];
@@ -288,6 +292,7 @@ app.post("/api/workloads", (req, res) => {
     pids: config.pids,
     createdAt: new Date().toISOString(),
     url: config.port ? `http://localhost:${config.port}` : null,
+    overlayDir: config.rootfs ? overlayDir : null,
     stats: null,
     history: [],
     lastSnapshot: null

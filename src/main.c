@@ -148,6 +148,7 @@ struct container_args {
     char **command;
     int gate_fd;
     char *rootfs;
+    char *overlay_dir;
 };
 
 /* PID of the container's init process, used by the signal handler */
@@ -265,8 +266,27 @@ int container_main(void *arg) {
         return 1;
     }
 
-    /* Change root filesystem */
-    if (chroot(args->rootfs) == -1) {
+    /* Build an overlay root: image is read-only, writes go to overlay_dir */
+    if (args->overlay_dir) {
+        char upper[512], work[512], merged[512], opts[1536];
+        snprintf(upper, sizeof(upper), "%s/upper", args->overlay_dir);
+        snprintf(work, sizeof(work), "%s/work", args->overlay_dir);
+        snprintf(merged, sizeof(merged), "%s/merged", args->overlay_dir);
+        mkdir(upper, 0755);
+        mkdir(work, 0755);
+        mkdir(merged, 0755);
+        snprintf(opts, sizeof(opts),
+                 "lowerdir=%s,upperdir=%s,workdir=%s",
+                 args->rootfs, upper, work);
+        if (mount("overlay", merged, "overlay", 0, opts) == -1) {
+            perror("mount overlay");
+            return 1;
+        }
+        if (chroot(merged) == -1) {
+            perror("chroot");
+            return 1;
+        }
+    } else if (chroot(args->rootfs) == -1) {
         perror("chroot");
         return 1;
     }
@@ -303,6 +323,7 @@ int main(int argc, char *argv[]) {
     int command_index = 2;
     int host_network = 0;
     char *rootfs = ROOTFS;
+    char *overlay_dir = NULL;
 
     /* Parse command-line options */
     while (command_index < argc) {
@@ -363,6 +384,13 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
         }
+        else if (strcmp(argv[command_index], "--overlay") == 0) {
+            if (++command_index >= argc) {
+                fprintf(stderr, "Missing overlay path\n");
+                return 1;
+            }
+            overlay_dir = argv[command_index];
+        }
         else if (strcmp(argv[command_index], "--rootfs") == 0) {
             if (++command_index >= argc) {
                 fprintf(stderr, "Missing rootfs path\n");
@@ -404,7 +432,8 @@ int main(int argc, char *argv[]) {
     struct container_args args = {
         .command = &argv[command_index],
         .gate_fd = gate[0],
-        .rootfs = rootfs
+        .rootfs = rootfs,
+        .overlay_dir = overlay_dir
     };
 
     /* Allocate child stack */
