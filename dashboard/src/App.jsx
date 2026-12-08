@@ -24,7 +24,8 @@ function App() {
   const [creating, setCreating] = useState(false);
 
   const [form, setForm] = useState({
-    name: ""
+    name: "",
+    profile: "web-server"
   });
 
   // Active workload count
@@ -164,13 +165,19 @@ function App() {
 
     setCreating(true);
 
-    const success = await createWorkload(name, "demo-worker");
+    const success = await createWorkload(
+      name,
+      form.profile
+    );
 
     setCreating(false);
 
     if (success) {
       setShowModal(false);
-      setForm({ name: "" });
+      setForm({
+        name: "",
+        profile: "web-server"
+      });
     }
   };
 
@@ -504,26 +511,42 @@ function App() {
 
                   </div>
 
-                  <button
-                    className="workload-control"
-                    onClick={() => toggle(c.id)}
-                  >
+                  <div className="workload-actions">
 
-                    {c.status === "running" ? (
-                      <>
-                        <Square size={14} />
-                        Stop workload
-                      </>
-                    ) : (
-                      <>
-                        <Play size={14} />
-                        Relaunch workload
-                      </>
+                    {/* Open application in browser */}
+                    {c.status === "running" && c.url && (
+                      <a
+                        className="workload-control"
+                        href={c.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <ArrowUpRight size={15} />
+                        Open application
+                      </a>
                     )}
 
-                    <ArrowUpRight size={15} />
+                    {/* Stop or relaunch workload */}
+                    <button
+                      className="workload-control"
+                      onClick={() => toggle(c.id)}
+                    >
+                      {c.status === "running" ? (
+                        <>
+                          <Square size={14} />
+                          Stop workload
+                        </>
+                      ) : (
+                        <>
+                          <Play size={14} />
+                          Relaunch workload
+                        </>
+                      )}
 
-                  </button>
+                      <ArrowUpRight size={15} />
+                    </button>
+
+                  </div>
 
                 </article>
 
@@ -702,6 +725,32 @@ function App() {
                     })
                   }
                 />
+              </label>
+
+              <label>
+                APPLICATION
+
+                <select
+                  value={form.profile}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      profile: e.target.value
+                    })
+                  }
+                >
+                  <option value="web-server">
+                    BusyBox Web Server
+                  </option>
+
+                  <option value="demo-worker">
+                    Demo Worker
+                  </option>
+
+                  <option value="light-worker">
+                    Light Worker
+                  </option>
+                </select>
               </label>
 
               <div className="overline form-overline">

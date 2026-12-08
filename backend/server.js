@@ -96,7 +96,7 @@ app.post("/api/workloads", (req, res) => {
 
   const processHandle = spawn(RUNTIME, args, {
     detached: true,
-    stdio: "ignore"
+    stdio: "inherit"
   });
 
   const workload = {
@@ -121,9 +121,19 @@ app.post("/api/workloads", (req, res) => {
     workload.error = error.message;
   });
 
-  processHandle.on("exit", (code) => {
+  processHandle.on("exit", (code, signal) => {
     workload.status = "stopped";
     workload.exitCode = code;
+    workload.signal = signal;
+
+    console.log(
+      `[KESTREL] Workload "${workload.name}" exited`,
+      {
+        pid: workload.pid,
+        code,
+        signal
+      }
+    );
   });
 
   res.status(201).json({
