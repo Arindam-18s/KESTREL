@@ -1,3 +1,4 @@
+import Monitor from "./Monitor";
 import { useEffect, useState } from "react";
 import {
   Activity, Box, Cpu, MemoryStick, Network, Plus,
@@ -214,6 +215,7 @@ function App() {
 
         <div className="header-right">
           <BackendStatus online={backendOnline} />
+          <Monitor />
 
           <span className="connection">
             <i />
