@@ -1,5 +1,5 @@
 import express from "express";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
@@ -12,13 +12,18 @@ app.use(express.json());
 const ROOT = path.resolve("..");
 const RUNTIME = path.join(ROOT, "build/kestrel");
 const ROOTFS = path.join(ROOT, "rootfs");
-const CGROUP_BASE = "/sys/fs/cgroup";
 const CONTAINERS = path.join(ROOT, "containers");
-fs.mkdirSync(CONTAINERS, { recursive: true });
+const CGROUP_BASE = "/sys/fs/cgroup";
 const HISTORY_LENGTH = 60;
-const HEADROOM = 1.2;          // 20% above measured peak
-const MIN_MEMORY = 8 * 1024 * 1024;  // never go below 8 MB
-const MIN_CPU = 5;             // never go below 5%
+const HEADROOM = 1.2;
+const MIN_MEMORY = 8 * 1024 * 1024;
+const MIN_CPU = 5;
+
+const BRIDGE = "kbr0";
+const SUBNET = "10.200.0";
+const GATEWAY = `${SUBNET}.1`;
+
+fs.mkdirSync(CONTAINERS, { recursive: true });
 
 const workloads = new Map();
 
@@ -41,8 +46,8 @@ const profiles = {
     memory: "128M",
     cpu: 50,
     pids: 32,
-    network: "host",
     port: 8080,
+    hostPort: 8080,
     command: ["/bin/busybox", "httpd", "-f", "-p", "8080", "-h", "/www"]
   },
 
@@ -50,8 +55,8 @@ const profiles = {
     memory: "128M",
     cpu: 50,
     pids: 32,
-    network: "host",
     port: 8000,
+    hostPort: 8000,
     rootfs: path.join(ROOT, "images/python/rootfs"),
     command: ["/usr/local/bin/python3", "-m", "http.server", "8000", "--directory", "/www"]
   },
@@ -60,8 +65,8 @@ const profiles = {
     memory: "256M",
     cpu: 50,
     pids: 32,
-    network: "host",
     port: 3000,
+    hostPort: 3000,
     rootfs: path.join(ROOT, "images/node/rootfs"),
     command: ["/usr/local/bin/node", "-e", "require('http').createServer((q,s)=>s.end('Hello from KESTREL Node')).listen(3000,'0.0.0.0')"]
   },
@@ -73,6 +78,116 @@ const profiles = {
     command: ["/bin/sh", "-c", "while true; do :; done"]
   }
 };
+
+/* ---------- shell helpers ---------- */
+
+function run(cmd, args) {
+  return execFileSync(cmd, args, { stdio: "pipe" }).toString();
+}
+
+function ensureRule(table, chain, rule) {
+  try {
+    run("iptables", ["-t", table, "-C", chain, ...rule]);
+  } catch {
+    run("iptables", ["-t", table, "-A", chain, ...rule]);
+  }
+}
+
+/* One-time host setup: bridge, forwarding, and NAT for outbound traffic */
+function ensureBridge() {
+  const exists = spawnSync("ip", ["link", "show", BRIDGE]).status === 0;
+  if (!exists) {
+    run("ip", ["link", "add", BRIDGE, "type", "bridge"]);
+    run("ip", ["addr", "add", `${GATEWAY}/24`, "dev", BRIDGE]);
+    run("ip", ["link", "set", BRIDGE, "up"]);
+  }
+
+  fs.writeFileSync("/proc/sys/net/ipv4/ip_forward", "1");
+  fs.writeFileSync("/proc/sys/net/ipv4/conf/all/route_localnet", "1");
+
+  ensureRule("nat", "POSTROUTING", ["-s", `${SUBNET}.0/24`, "!", "-o", BRIDGE, "-j", "MASQUERADE"]);
+  ensureRule("nat", "POSTROUTING", ["-o", BRIDGE, "-j", "MASQUERADE"]);
+  ensureRule("filter", "FORWARD", ["-i", BRIDGE, "-j", "ACCEPT"]);
+  ensureRule("filter", "FORWARD", ["-o", BRIDGE, "-j", "ACCEPT"]);
+}
+
+/* Map a host port to a container IP and port */
+function setPublish(workload, add) {
+  const to = `${workload.ip}:${workload.containerPort}`;
+  const rules = [
+    ["nat", "PREROUTING", ["-p", "tcp", "--dport", String(workload.hostPort), "-j", "DNAT", "--to-destination", to]],
+    ["nat", "OUTPUT", ["-p", "tcp", "-d", "127.0.0.1", "--dport", String(workload.hostPort), "-j", "DNAT", "--to-destination", to]],
+    ["filter", "FORWARD", ["-p", "tcp", "-d", workload.ip, "--dport", String(workload.containerPort), "-j", "ACCEPT"]]
+  ];
+
+  for (const [table, chain, rule] of rules) {
+    if (add) {
+      ensureRule(table, chain, rule);
+    } else {
+      try {
+        run("iptables", ["-t", table, "-D", chain, ...rule]);
+      } catch {
+        // Rule already gone
+      }
+    }
+  }
+}
+
+/* ---------- allocation ---------- */
+
+const isActive = (w) => w.status === "running" || w.status === "stopping";
+
+function allocateIp() {
+  const used = new Set([...workloads.values()].filter(isActive).map((w) => w.ip));
+  for (let i = 2; i <= 254; i++) {
+    const ip = `${SUBNET}.${i}`;
+    if (!used.has(ip)) return ip;
+  }
+  throw new Error("No free container IP addresses");
+}
+
+function allocateHostPort(base) {
+  const used = new Set([...workloads.values()].filter(isActive).map((w) => w.hostPort));
+  let port = base;
+  while (used.has(port)) port++;
+  return port;
+}
+
+/* ---------- cleanup ---------- */
+
+function removeContainerDir(dir) {
+  const merged = path.join(dir, "merged");
+  const mounted = fs
+    .readFileSync("/proc/mounts", "utf8")
+    .split("\n")
+    .some((line) => line.split(" ")[1] === merged);
+
+  if (mounted) {
+    try {
+      run("umount", ["-l", merged]);
+    } catch {
+      // Still try to remove the folder below
+    }
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+function teardown(workload) {
+  if (workload.cleanedUp) return;
+  workload.cleanedUp = true;
+
+  try {
+    if (workload.hostPort) setPublish(workload, false);
+  } catch (error) {
+    console.error("[KESTREL] Port cleanup failed:", error.message);
+  }
+
+  try {
+    if (workload.overlayDir) removeContainerDir(workload.overlayDir);
+  } catch (error) {
+    console.error("[KESTREL] Folder cleanup failed:", error.message);
+  }
+}
 
 /* ---------- cgroup helpers ---------- */
 
@@ -160,21 +275,17 @@ function sampleWorkload(workload) {
 
 function refreshWorkloads() {
   for (const w of workloads.values()) {
-    if (w.status === "running" || w.status === "stopping") {
-      sampleWorkload(w);
-    }
+    if (isActive(w)) sampleWorkload(w);
   }
 }
 
 function publicWorkload(w) {
-  const { lastSnapshot, ...rest } = w;
+  const { lastSnapshot, cleanedUp, ...rest } = w;
   return rest;
 }
 
-/* ---------- limit changes ---------- */
+/* ---------- limits ---------- */
 
-// Applies new limits to a live container. Memory is lowered in two steps:
-// memory.high first (the kernel slows and reclaims), then memory.max.
 function applyLimits(workload, { memoryBytes, cpuPercent }) {
   const dir = cgroupDir(workload);
   if (!fs.existsSync(dir)) {
@@ -199,7 +310,6 @@ function formatMemory(bytes) {
   return `${Math.round(bytes / 1024 ** 2)}M`;
 }
 
-// Looks at recent usage and returns the smallest limits that still leave headroom.
 function computeRightSize(workload) {
   const h = workload.history;
   if (h.length < 5) {
@@ -215,6 +325,17 @@ function computeRightSize(workload) {
   };
 }
 
+function parseMemoryString(value) {
+  const match = String(value).trim().match(/^(\d+)\s*([KMG]?)$/i);
+  if (!match) return null;
+  const n = Number(match[1]);
+  const unit = match[2].toUpperCase();
+  const multiplier =
+    unit === "G" ? 1024 ** 3 : unit === "M" ? 1024 ** 2 : unit === "K" ? 1024 : 1;
+  const bytes = n * multiplier;
+  return bytes >= MIN_MEMORY ? bytes : null;
+}
+
 /* ---------- API ---------- */
 
 app.get("/api/health", (req, res) => {
@@ -222,7 +343,8 @@ app.get("/api/health", (req, res) => {
     status: "online",
     runtime: fs.existsSync(RUNTIME),
     rootfs: fs.existsSync(ROOTFS),
-    cgroupsV2: fs.existsSync("/sys/fs/cgroup/cgroup.controllers")
+    cgroupsV2: fs.existsSync("/sys/fs/cgroup/cgroup.controllers"),
+    bridge: fs.existsSync(`/sys/class/net/${BRIDGE}`)
   });
 });
 
@@ -239,9 +361,8 @@ app.get("/api/workloads/:id/stats", (req, res) => {
   if (!workload) {
     return res.status(404).json({ success: false, error: "Workload not found" });
   }
-  if (workload.status === "running" || workload.status === "stopping") {
-    sampleWorkload(workload);
-  }
+  if (isActive(workload)) sampleWorkload(workload);
+
   res.json({
     success: true,
     id: workload.id,
@@ -256,62 +377,84 @@ app.post("/api/workloads", (req, res) => {
   const config = profiles[profile];
 
   if (!config) {
-    return res.status(400).json({
-      success: false,
-      error: "Unknown workload profile"
-    });
+    return res.status(400).json({ success: false, error: "Unknown workload profile" });
   }
 
   const id = randomUUID();
-  const overlayDir = path.join(CONTAINERS, id);
-  fs.mkdirSync(overlayDir, { recursive: true });
+
+  let ip;
+  try {
+    ip = allocateIp();
+  } catch (error) {
+    return res.status(503).json({ success: false, error: error.message });
+  }
+
+  const hostPort = config.hostPort ? allocateHostPort(config.hostPort) : null;
+  const overlayDir = config.rootfs ? path.join(CONTAINERS, id) : null;
+  if (overlayDir) fs.mkdirSync(overlayDir, { recursive: true });
 
   const args = [
     "run",
     "--memory", config.memory,
     "--cpu", String(config.cpu),
     "--pids", String(config.pids),
+    "--ip", ip,
     ...(config.rootfs ? ["--rootfs", config.rootfs, "--overlay", overlayDir] : []),
-    ...(config.network === "host" ? ["--network", "host"] : []),
     ...config.command
   ];
-
-  const processHandle = spawn(RUNTIME, args, {
-    detached: true,
-    stdio: "inherit"
-  });
 
   const workload = {
     id,
     name: name || profile,
     profile,
-    pid: processHandle.pid,
+    pid: null,
     status: "running",
     memory: config.memory,
     cpu: config.cpu,
     pids: config.pids,
+    ip,
+    containerPort: config.port ?? null,
+    hostPort,
+    url: hostPort ? `http://localhost:${hostPort}` : null,
+    overlayDir,
     createdAt: new Date().toISOString(),
-    url: config.port ? `http://localhost:${config.port}` : null,
-    overlayDir: config.rootfs ? overlayDir : null,
     stats: null,
     history: [],
-    lastSnapshot: null
+    lastSnapshot: null,
+    cleanedUp: false
   };
 
   workloads.set(id, workload);
 
+  const processHandle = spawn(RUNTIME, args, {
+    detached: true,
+    stdio: "inherit"
+  });
+  workload.pid = processHandle.pid;
+
+  if (hostPort) {
+    try {
+      setPublish(workload, true);
+    } catch (error) {
+      workload.error = `Port mapping failed: ${error.message}`;
+    }
+  }
+
   processHandle.on("error", (error) => {
     workload.status = "failed";
     workload.error = error.message;
+    teardown(workload);
   });
 
   processHandle.on("exit", (code, signal) => {
     workload.status = "stopped";
     workload.exitCode = code;
     workload.signal = signal;
+    teardown(workload);
 
     console.log(`[KESTREL] Workload "${workload.name}" exited`, {
       pid: workload.pid,
+      ip: workload.ip,
       code,
       signal
     });
@@ -323,8 +466,6 @@ app.post("/api/workloads", (req, res) => {
   });
 });
 
-// Change limits on a running container.
-// Body: { memory: "96M", cpu: 30 }  (either or both)
 app.patch("/api/workloads/:id/limits", (req, res) => {
   const workload = workloads.get(req.params.id);
   if (!workload) {
@@ -361,7 +502,6 @@ app.patch("/api/workloads/:id/limits", (req, res) => {
   }
 });
 
-// Set each limit to measured peak plus headroom, then apply it.
 app.post("/api/workloads/:id/right-size", (req, res) => {
   const workload = workloads.get(req.params.id);
   if (!workload) {
@@ -371,10 +511,7 @@ app.post("/api/workloads/:id/right-size", (req, res) => {
     return res.status(409).json({ success: false, error: "Workload is not running" });
   }
 
-  const before = {
-    memory: workload.memory,
-    cpu: workload.cpu
-  };
+  const before = { memory: workload.memory, cpu: workload.cpu };
 
   try {
     const suggested = computeRightSize(workload);
@@ -383,10 +520,7 @@ app.post("/api/workloads/:id/right-size", (req, res) => {
     res.json({
       success: true,
       before,
-      after: {
-        memory: workload.memory,
-        cpu: workload.cpu
-      },
+      after: { memory: workload.memory, cpu: workload.cpu },
       workload: publicWorkload(workload)
     });
   } catch (error) {
@@ -398,44 +532,29 @@ app.post("/api/workloads/:id/stop", (req, res) => {
   const workload = workloads.get(req.params.id);
 
   if (!workload) {
-    return res.status(404).json({
-      success: false,
-      error: "Workload not found"
-    });
+    return res.status(404).json({ success: false, error: "Workload not found" });
   }
 
   if (workload.status !== "running") {
-    return res.json({
-      success: true,
-      workload: publicWorkload(workload)
-    });
+    return res.json({ success: true, workload: publicWorkload(workload) });
   }
 
   try {
     process.kill(-workload.pid, "SIGTERM");
     workload.status = "stopping";
-
-    res.json({
-      success: true,
-      workload: publicWorkload(workload)
-    });
+    res.json({ success: true, workload: publicWorkload(workload) });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error.message
-    });
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// "512M", "1G", "96M" -> bytes
-function parseMemoryString(value) {
-  const match = String(value).trim().match(/^(\d+)\s*([KMG]?)$/i);
-  if (!match) return null;
-  const n = Number(match[1]);
-  const unit = match[2].toUpperCase();
-  const multiplier = unit === "G" ? 1024 ** 3 : unit === "M" ? 1024 ** 2 : unit === "K" ? 1024 : 1;
-  const bytes = n * multiplier;
-  return bytes >= MIN_MEMORY ? bytes : null;
+/* ---------- startup ---------- */
+
+try {
+  ensureBridge();
+  console.log(`[KESTREL] Bridge ${BRIDGE} ready on ${GATEWAY}/24`);
+} catch (error) {
+  console.error("[KESTREL] Network setup failed:", error.message);
 }
 
 app.listen(PORT, "127.0.0.1", () => {

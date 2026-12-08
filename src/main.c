@@ -143,6 +143,8 @@
 #define STACK_SIZE (1024 * 1024)
 #define ROOTFS "/home/arindam_at-unix/projects/kestrel/rootfs"
 #define CGROUP_BASE "/sys/fs/cgroup"
+#define BRIDGE "kbr0"
+#define GATEWAY "10.200.0.1"
 
 struct container_args {
     char **command;
@@ -154,8 +156,8 @@ struct container_args {
 /* PID of the container's init process, used by the signal handler */
 static volatile pid_t child_pid = -1;
 
-/* On SIGTERM or SIGINT, kill the container. SIGKILL is used because
-   PID 1 inside a PID namespace ignores signals it has no handler for. */
+/* SIGTERM or SIGINT kills the container. PID 1 in a PID namespace ignores
+   signals without a handler, so we use SIGKILL. */
 static void forward_kill(int sig) {
     (void)sig;
     if (child_pid > 0)
@@ -203,6 +205,65 @@ unsigned long long parse_memory(const char *value) {
     return size * multiplier;
 }
 
+/* Run a shell command, reporting failures */
+static int run_cmd(const char *cmd) {
+    int status = system(cmd);
+    if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "network step failed: %s\n", cmd);
+        return -1;
+    }
+    return 0;
+}
+
+/* Remove the host end of a veth pair. Deleting it also removes the peer. */
+static void net_down(const char *host_veth) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "ip link del %s 2>/dev/null", host_veth);
+    (void)system(cmd);
+}
+
+/* Create a veth pair. The host end joins the bridge. The peer goes into the
+   container's network namespace as eth0 with the given IP. */
+static int net_up(pid_t pid, const char *ip, char *host_veth, size_t size) {
+    char peer[32];
+    char cmd[512];
+    int p = (int)pid;
+
+    snprintf(host_veth, size, "hv%d", p);
+    snprintf(peer, sizeof(peer), "pv%d", p);
+
+    net_down(host_veth);
+
+    snprintf(cmd, sizeof(cmd), "ip link add %s type veth peer name %s", host_veth, peer);
+    if (run_cmd(cmd) == -1) return -1;
+
+    snprintf(cmd, sizeof(cmd), "ip link set %s master %s", host_veth, BRIDGE);
+    if (run_cmd(cmd) == -1) return -1;
+
+    snprintf(cmd, sizeof(cmd), "ip link set %s up", host_veth);
+    if (run_cmd(cmd) == -1) return -1;
+
+    snprintf(cmd, sizeof(cmd), "ip link set %s netns %d", peer, p);
+    if (run_cmd(cmd) == -1) return -1;
+
+    snprintf(cmd, sizeof(cmd), "nsenter -t %d -n ip link set %s name eth0", p, peer);
+    if (run_cmd(cmd) == -1) return -1;
+
+    snprintf(cmd, sizeof(cmd), "nsenter -t %d -n ip addr add %s/24 dev eth0", p, ip);
+    if (run_cmd(cmd) == -1) return -1;
+
+    snprintf(cmd, sizeof(cmd), "nsenter -t %d -n ip link set eth0 up", p);
+    if (run_cmd(cmd) == -1) return -1;
+
+    snprintf(cmd, sizeof(cmd), "nsenter -t %d -n ip link set lo up", p);
+    if (run_cmd(cmd) == -1) return -1;
+
+    snprintf(cmd, sizeof(cmd), "nsenter -t %d -n ip route add default via %s", p, GATEWAY);
+    if (run_cmd(cmd) == -1) return -1;
+
+    return 0;
+}
+
 /* Configure resource limits */
 int setup_cgroup(
     const char *path,
@@ -217,24 +278,21 @@ int setup_cgroup(
         return -1;
     }
 
-    /* Memory limit */
     snprintf(file, sizeof(file), "%s/memory.max", path);
     snprintf(value, sizeof(value), "%llu", memory);
     if (write_file(file, value) == -1)
         goto fail;
 
-    /* Process limit */
     snprintf(file, sizeof(file), "%s/pids.max", path);
     snprintf(value, sizeof(value), "%d", pids);
     if (write_file(file, value) == -1)
         goto fail;
 
-    /* CPU quota */
     snprintf(file, sizeof(file), "%s/cpu.max", path);
     snprintf(value, sizeof(value), "%d 100000", cpu * 1000);
-
     if (write_file(file, value) == -1)
         goto fail;
+
     return 0;
 fail:
     rmdir(path);
@@ -245,7 +303,7 @@ fail:
 int container_main(void *arg) {
     struct container_args *args = arg;
 
-    /* Wait for parent to attach us to cgroup */
+    /* Wait until the parent has attached us to the cgroup and network */
     char token;
     if (read(args->gate_fd, &token, 1) != 1) {
         perror("container gate");
@@ -254,20 +312,18 @@ int container_main(void *arg) {
     close(args->gate_fd);
     printf("KESTREL: Entering container...\n");
 
-    /* Make mount propagation private */
     if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == -1) {
         perror("mount private");
         return 1;
     }
 
-    /* Isolate hostname */
     if (sethostname("kestrel-container", 17) == -1) {
         perror("sethostname");
         return 1;
     }
 
-    /* Build an overlay root: image is read-only, writes go to overlay_dir */
     if (args->overlay_dir) {
+        /* Build an overlay root: the image is read-only, writes go to overlay_dir */
         char upper[512], work[512], merged[512], opts[1536];
         snprintf(upper, sizeof(upper), "%s/upper", args->overlay_dir);
         snprintf(work, sizeof(work), "%s/work", args->overlay_dir);
@@ -290,12 +346,12 @@ int container_main(void *arg) {
         perror("chroot");
         return 1;
     }
+
     if (chdir("/") == -1) {
         perror("chdir");
         return 1;
     }
 
-    /* Mount proc */
     if (mount("proc", "/proc", "proc",
               MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == -1) {
         perror("mount proc");
@@ -312,11 +368,10 @@ int container_main(void *arg) {
 int main(int argc, char *argv[]) {
     if (argc < 3 || strcmp(argv[1], "run") != 0) {
         fprintf(stderr,
-            "Usage: kestrel run [--memory SIZE] [--cpu PERCENT] [--pids COUNT] [--network host] <command>\n");
+            "Usage: kestrel run [--memory SIZE] [--cpu PERCENT] [--pids COUNT] [--ip 10.200.0.X] [--network host] [--rootfs DIR] [--overlay DIR] <command>\n");
         return 1;
     }
 
-    /* Default limits */
     unsigned long long memory_limit = 128ULL * 1024 * 1024;
     int cpu_limit = 50;
     int pids_limit = 32;
@@ -324,8 +379,9 @@ int main(int argc, char *argv[]) {
     int host_network = 0;
     char *rootfs = ROOTFS;
     char *overlay_dir = NULL;
+    char *container_ip = NULL;
+    char host_veth[32] = "";
 
-    /* Parse command-line options */
     while (command_index < argc) {
         if (strcmp(argv[command_index], "--") == 0) {
             command_index++;
@@ -371,12 +427,24 @@ int main(int argc, char *argv[]) {
             }
             pids_limit = (int)value;
         }
+
+        else if (strcmp(argv[command_index], "--ip") == 0) {
+            if (++command_index >= argc) {
+                fprintf(stderr, "Missing IP address\n");
+                return 1;
+            }
+            if (strncmp(argv[command_index], "10.200.0.", 9) != 0) {
+                fprintf(stderr, "IP must be inside 10.200.0.0/24\n");
+                return 1;
+            }
+            container_ip = argv[command_index];
+        }
+
         else if (strcmp(argv[command_index], "--network") == 0) {
             if (++command_index >= argc) {
                 fprintf(stderr, "Missing network mode\n");
                 return 1;
             }
-
             if (strcmp(argv[command_index], "host") == 0) {
                 host_network = 1;
             } else {
@@ -384,13 +452,7 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
         }
-        else if (strcmp(argv[command_index], "--overlay") == 0) {
-            if (++command_index >= argc) {
-                fprintf(stderr, "Missing overlay path\n");
-                return 1;
-            }
-            overlay_dir = argv[command_index];
-        }
+
         else if (strcmp(argv[command_index], "--rootfs") == 0) {
             if (++command_index >= argc) {
                 fprintf(stderr, "Missing rootfs path\n");
@@ -398,37 +460,45 @@ int main(int argc, char *argv[]) {
             }
             rootfs = argv[command_index];
         }
+
+        else if (strcmp(argv[command_index], "--overlay") == 0) {
+            if (++command_index >= argc) {
+                fprintf(stderr, "Missing overlay path\n");
+                return 1;
+            }
+            overlay_dir = argv[command_index];
+        }
+
         else {
             break;
         }
         command_index++;
     }
+
     if (command_index >= argc) {
         fprintf(stderr, "No command specified\n");
         return 1;
     }
 
-    /* Create unique cgroup path */
+    /* Host networking means no separate network namespace, so no veth */
+    if (host_network)
+        container_ip = NULL;
+
     char cgroup_path[256];
     snprintf(cgroup_path, sizeof(cgroup_path),
              CGROUP_BASE "/kestrel-%d", getpid());
     printf("KESTREL: Creating resource limits...\n");
-    if (setup_cgroup(
-            cgroup_path,
-            memory_limit,
-            cpu_limit,
-            pids_limit
-        ) == -1) {
+    if (setup_cgroup(cgroup_path, memory_limit, cpu_limit, pids_limit) == -1) {
         return 1;
     }
 
-    /* Create synchronization pipe */
     int gate[2];
     if (pipe(gate) == -1) {
         perror("pipe");
         rmdir(cgroup_path);
         return 1;
     }
+
     struct container_args args = {
         .command = &argv[command_index],
         .gate_fd = gate[0],
@@ -436,7 +506,6 @@ int main(int argc, char *argv[]) {
         .overlay_dir = overlay_dir
     };
 
-    /* Allocate child stack */
     char *stack = malloc(STACK_SIZE);
     if (!stack) {
         perror("malloc");
@@ -446,7 +515,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Stop handler: SIGTERM/SIGINT from the backend or Ctrl+C kill the container */
+    /* Stop handler: SIGTERM and SIGINT kill the container */
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = forward_kill;
@@ -457,7 +526,6 @@ int main(int argc, char *argv[]) {
     printf("KESTREL: Starting container...\n");
     fflush(stdout);
 
-    /* Create namespaces */
     pid_t pid = clone(
         container_main,
         stack + STACK_SIZE,
@@ -476,7 +544,6 @@ int main(int argc, char *argv[]) {
     child_pid = pid;
     close(gate[0]);
 
-    /* Attach child to cgroup */
     char cgroup_file[512];
     char pid_string[32];
     snprintf(cgroup_file, sizeof(cgroup_file),
@@ -491,12 +558,26 @@ int main(int argc, char *argv[]) {
         rmdir(cgroup_path);
         return 1;
     }
+
+    if (container_ip) {
+        if (net_up(pid, container_ip, host_veth, sizeof(host_veth)) == -1) {
+            net_down(host_veth);
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
+            close(gate[1]);
+            free(stack);
+            rmdir(cgroup_path);
+            return 1;
+        }
+        printf("KESTREL: Network ready: %s on %s\n", container_ip, host_veth);
+    }
+
     printf("KESTREL: Resource limits applied!\n");
     printf("  Memory: %llu bytes\n", memory_limit);
     printf("  CPU:    %d%%\n", cpu_limit);
     printf("  PIDs:   %d\n", pids_limit);
 
-    /* Release child */
+    /* Release the container */
     char token = '1';
     if (write(gate[1], &token, 1) != 1) {
         perror("release container");
@@ -504,7 +585,6 @@ int main(int argc, char *argv[]) {
     }
     close(gate[1]);
 
-    /* Wait for container. Retry if a signal interrupts waitpid. */
     int status = 0;
     while (waitpid(pid, &status, 0) == -1) {
         if (errno != EINTR) {
@@ -514,12 +594,14 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    /* Cleanup: the container is dead now, so its cgroup can be removed */
     child_pid = -1;
     printf("KESTREL: Cleaning up...\n");
+    if (container_ip)
+        net_down(host_veth);
     rmdir(cgroup_path);
     free(stack);
     printf("KESTREL: Container finished.\n");
+
     if (WIFEXITED(status))
         return WEXITSTATUS(status);
     return 1;
