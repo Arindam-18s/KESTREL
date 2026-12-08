@@ -3,6 +3,7 @@ import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
+import os from "node:os";
 
 const app = express();
 const PORT = 3001;
@@ -275,12 +276,15 @@ function sampleWorkload(workload) {
 
 function refreshWorkloads() {
   for (const w of workloads.values()) {
-    if (isActive(w)) sampleWorkload(w);
+    if (isActive(w)) {
+      sampleWorkload(w);
+      sampleNetwork(w);
+    }
   }
 }
 
 function publicWorkload(w) {
-  const { lastSnapshot, cleanedUp, ...rest } = w;
+  const { lastSnapshot, cleanedUp, netPrev, ...rest } = w;
   return rest;
 }
 
@@ -542,6 +546,163 @@ app.post("/api/workloads/:id/stop", (req, res) => {
   try {
     process.kill(-workload.pid, "SIGTERM");
     workload.status = "stopping";
+    res.json({ success: true, workload: publicWorkload(workload) });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/* ---------- network: bandwidth and live throughput ---------- */
+
+function containerPid(workload) {
+  const procs = readCgroupFile(path.join(cgroupDir(workload), "cgroup.procs"));
+  if (!procs) return null;
+  const first = Number(procs.split(/\s+/)[0]);
+  return Number.isFinite(first) && first > 0 ? first : null;
+}
+
+function hostVethName(workload) {
+  const p = containerPid(workload);
+  return p ? `hv${p}` : null;
+}
+
+function ifaceExists(iface) {
+  return fs.existsSync(`/sys/class/net/${iface}`);
+}
+
+function readIfaceBytes(iface) {
+  const base = `/sys/class/net/${iface}/statistics`;
+  const rx = readNumber(path.join(base, "rx_bytes"));
+  const tx = readNumber(path.join(base, "tx_bytes"));
+  return rx == null || tx == null ? null : { rx, tx };
+}
+
+function clearBandwidth(iface) {
+  for (const args of [
+    ["qdisc", "del", "dev", iface, "root"],
+    ["qdisc", "del", "dev", iface, "ingress"]
+  ]) {
+    try {
+      run("tc", args);
+    } catch {
+      /* nothing to remove */
+    }
+  }
+}
+
+// Shape both directions with tbf. tbf queues packets and sends them at the
+// set rate; it never drops them, so TCP slows down smoothly instead of collapsing.
+//   host -> container: egress of the host veth
+//   container -> host: egress of eth0 inside the container's network namespace
+function applyBandwidth(workload, mbit) {
+  const iface = hostVethName(workload);
+  const pid = containerPid(workload);
+  if (!iface || !ifaceExists(iface) || !pid) {
+    throw new Error("Container network interface not found");
+  }
+
+  clearBandwidth(iface);
+  try {
+    run("nsenter", ["-t", String(pid), "-n", "tc", "qdisc", "del", "dev", "eth0", "root"]);
+  } catch {
+    /* no shaping to remove */
+  }
+
+  if (mbit != null) {
+    const rate = `${mbit}mbit`;
+    const burst = `${Math.max(16, mbit * 4)}kbit`;
+
+    run("tc", [
+      "qdisc", "add", "dev", iface, "root", "tbf",
+      "rate", rate, "burst", burst, "latency", "200ms"
+    ]);
+
+    run("nsenter", [
+      "-t", String(pid), "-n",
+      "tc", "qdisc", "add", "dev", "eth0", "root", "tbf",
+      "rate", rate, "burst", burst, "latency", "200ms"
+    ]);
+  }
+
+  workload.bandwidthMbit = mbit;
+}
+
+function sampleNetwork(workload) {
+  const iface = hostVethName(workload);
+  if (!iface || !ifaceExists(iface)) return;
+
+  const bytes = readIfaceBytes(iface);
+  if (!bytes) return;
+
+  const now = Date.now();
+  const prev = workload.netPrev;
+  let downMbps = 0;
+  let upMbps = 0;
+
+  if (prev && now > prev.t) {
+    const seconds = (now - prev.t) / 1000;
+    downMbps = ((bytes.rx - prev.rx) * 8) / seconds / 1e6;
+    upMbps = ((bytes.tx - prev.tx) * 8) / seconds / 1e6;
+  }
+
+  workload.netPrev = { t: now, tx: bytes.tx, rx: bytes.rx };
+  workload.net = {
+    iface,
+    downMbps: round(Math.max(0, downMbps)),
+    upMbps: round(Math.max(0, upMbps))
+  };
+}
+
+function hostCapacity() {
+  const meminfo = readCgroupFile("/proc/meminfo") ?? "";
+  const match = meminfo.match(/MemTotal:\s+(\d+)\s+kB/);
+  return {
+    cpus: os.cpus().length,
+    memoryBytes: match ? Number(match[1]) * 1024 : null
+  };
+}
+
+app.get("/api/capacity", (req, res) => {
+  refreshWorkloads();
+  const active = [...workloads.values()].filter(isActive);
+  const sum = (pick) => active.reduce((total, w) => total + (pick(w) ?? 0), 0);
+
+  res.json({
+    success: true,
+    host: hostCapacity(),
+    containers: active.length,
+    reserved: {
+      cpuPercent: sum((w) => w.cpu),
+      memoryBytes: sum((w) => w.stats?.memoryLimitBytes)
+    },
+    used: {
+      cpuPercent: sum((w) => w.stats?.cpuPercent),
+      memoryBytes: sum((w) => w.stats?.memoryBytes)
+    }
+  });
+});
+
+// Body: { "mbit": 5 } to cap, { "mbit": null } to remove the cap
+app.patch("/api/workloads/:id/bandwidth", (req, res) => {
+  const workload = workloads.get(req.params.id);
+  if (!workload) {
+    return res.status(404).json({ success: false, error: "Workload not found" });
+  }
+  if (workload.status !== "running") {
+    return res.status(409).json({ success: false, error: "Workload is not running" });
+  }
+
+  const raw = (req.body ?? {}).mbit ?? null;
+  const mbit = raw === null ? null : Number(raw);
+  if (mbit !== null && (!Number.isFinite(mbit) || mbit < 1 || mbit > 1000)) {
+    return res.status(400).json({
+      success: false,
+      error: "Bandwidth must be 1 to 1000 Mbit/s, or null for unlimited"
+    });
+  }
+
+  try {
+    applyBandwidth(workload, mbit);
     res.json({ success: true, workload: publicWorkload(workload) });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });

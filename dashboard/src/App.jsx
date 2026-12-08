@@ -215,7 +215,6 @@ function App() {
 
         <div className="header-right">
           <BackendStatus online={backendOnline} />
-          <Monitor />
 
           <span className="connection">
             <i />
@@ -287,6 +286,9 @@ function App() {
             </div>
           </div>
 
+        </section>
+        <section>
+                    <Monitor />
         </section>
 
         {/* SYSTEM STRIP */}
