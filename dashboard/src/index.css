@@ -236,3 +236,14 @@ button { cursor: pointer; }
 .backend-status.offline .status-dot {
   background: #ff7777;
 }
+
+.workload-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.workload-actions a {
+  text-decoration: none;
+  box-sizing: border-box;
+}
