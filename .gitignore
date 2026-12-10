@@ -1,7 +1,7 @@
 build/
 backend/node_modules/
 dashboard/node_modules/
+dashboard/dist/
 images/
 containers/
-sandboxes/
-sandboxes/
+logs/

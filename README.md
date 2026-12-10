@@ -1,203 +1,45 @@
 # KESTREL
 
-### A lightweight Linux container runtime built from scratch in C.
+A small container runtime in C, with a Node backend and a React dashboard.
+Current product: disposable, seeded MySQL databases for developers and testers.
 
-**KESTREL** is an experimental Linux container runtime designed to run isolated workloads with configurable resource limits. It explores the core Linux mechanisms behind containerization, including namespaces, cgroups, process isolation, and filesystem isolation.
+## What it does
 
-The goal is to understand and implement container-runtime fundamentals without relying on Docker or other existing container engines.
+- Start a MySQL 8.0 sandbox from a template (a schema with sample data) in under a minute.
+- Each sandbox has its own database, login, memory limit, and IP address.
+- Sandboxes cannot see each other's databases or reach each other over the network.
+- Sandboxes expire automatically (5 minutes to 4 hours), and can be extended up to 4 hours total.
+- Reset a sandbox to its template, export a SQL dump, or view its logs.
+- Right-size a sandbox to what it actually uses.
 
----
+## Run it
 
-## Overview
+    # terminal 1: runtime backend (needs sudo for namespaces, cgroups, and networking)
+    cd backend && sudo $(which node) server.js
 
-KESTREL provides a minimal environment for running Linux processes with resource constraints and isolation.
+    # terminal 2: dashboard
+    cd dashboard && npm run dev
 
-Instead of wrapping an existing container engine, KESTREL directly interacts with Linux kernel features to create and manage isolated processes.
+Open http://localhost:5173.
 
-The project also includes a React-based dashboard, **KESTREL Flight Deck**, which will provide a visual interface for managing workloads and monitoring runtime activity.
+## Layout
 
-## Key Features
+    src/main.c          the runtime: namespaces, cgroups, overlayfs, veth networking
+    backend/server.js   API: sandboxes, templates, limits, expiry, port mapping
+    dashboard/src/      React UI
+    templates/          seed schemas loaded into new sandboxes
+    images/mysql/      MySQL rootfs (not in git, see below)
 
-- **Process Isolation** — Uses Linux namespaces to isolate processes.
-- **UTS Isolation** — Allows workloads to use their own hostname.
-- **PID Isolation** — Provides an isolated process ID namespace.
-- **Mount Isolation** — Separates mount namespaces and filesystem views.
-- **Filesystem Isolation** — Uses `chroot` to provide a separate root filesystem.
-- **Memory Limits** — Controls workload memory through cgroups v2.
-- **CPU Limits** — Configures CPU usage quotas.
-- **Process Limits** — Restricts the number of processes a workload can create.
-- **Interactive Shell** — Supports running commands inside the isolated environment.
-- **Flight Deck Dashboard** — A React-based interface currently under development.
+## Getting the MySQL image
 
-## Tech Stack
+    sudo mkdir -p images/mysql/rootfs
+    sudo crane export mysql:8.0 - | sudo tar -x -C images/mysql/rootfs
 
-| Component | Technology |
-|---|---|
-| Runtime | C |
-| Operating System | Linux |
-| Process Isolation | Linux Namespaces |
-| Resource Management | cgroups v2 |
-| Filesystem Isolation | chroot |
-| Frontend | React |
-| Build Tool | Vite |
-| Styling | CSS |
-| Icons | Lucide React |
+Then copy `kestrel-sandbox` into `images/mysql/rootfs/usr/local/bin/`.
 
-## Architecture
+## Limits
 
-```text
-                 KESTREL
-                    |
-          +---------+---------+
-          |                   |
-     C Runtime           Flight Deck
-          |                   |
-    Linux Kernel          React + Vite
-          |
-    +-----+------+
-    |            |
- Namespaces    cgroups v2
-    |            |
-    |       +----+-----+
-    |       |    |     |
-    |    Memory CPU   PIDs
-    |
-    +-- UTS Namespace
-    +-- PID Namespace
-    +-- Mount Namespace
-    |
-  Isolated Workload
-    |
-  Separate Root Filesystem
-```
-
-## Getting Started
-
-### Requirements
-
-- Linux environment
-- GCC
-- Linux kernel with namespace support
-- cgroups v2
-- Node.js and npm (for the dashboard)
-
-> **Note:** KESTREL is currently developed and tested in an Ubuntu environment using WSL2.
-
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/Arindam-18s/KESTREL.git
-cd KESTREL
-```
-
-### 2. Build the runtime
-
-```bash
-mkdir -p build
-gcc -Wall -Wextra -std=gnu11 src/main.c -o build/kestrel
-```
-
-### 3. Run a workload
-
-Run a shell inside the isolated environment:
-
-```bash
-sudo ./build/kestrel run /bin/sh
-```
-
-### 4. Configure resource limits
-
-KESTREL supports configurable memory, CPU, and process limits.
-
-```bash
-sudo ./build/kestrel run \
-  --memory 256M \
-  --cpu 75 \
-  --pids 64 \
-  /bin/sh
-```
-
-Example configuration:
-
-| Resource | Limit |
-|---|---:|
-| Memory | 256 MB |
-| CPU | 75% |
-| Processes | 64 |
-
-### 5. Launch the dashboard
-
-```bash
-cd dashboard
-npm install
-npm run dev
-```
-
-Open the local URL printed by Vite in your browser.
-
-> The dashboard is currently a frontend prototype using sample data. Runtime integration is planned as the next development milestone.
-
-## Project Structure
-
-```text
-KESTREL/
-│
-├── build/                  # Compiled runtime binary
-│
-├── dashboard/              # React + Vite dashboard
-│   ├── src/
-│   │   ├── App.jsx
-│   │   └── index.css
-│   └── package.json
-│
-├── docs/                   # Project documentation
-│
-├── include/                # Header files
-│
-├── rootfs/                 # Minimal workload root filesystem
-│
-├── src/
-│   └── main.c              # Core runtime implementation
-│
-├── tests/                  # Runtime tests
-│
-└── README.md
-```
-
-## Development Roadmap
-
-- [x] Initial C-based runtime
-- [x] Process execution using Linux namespaces
-- [x] UTS, PID, and mount namespace isolation
-- [x] Basic filesystem isolation using chroot
-- [x] cgroups v2 integration
-- [x] Configurable memory limits
-- [x] Configurable CPU limits
-- [x] Configurable process limits
-- [x] Basic interactive shell execution
-- [x] Initial React dashboard
-- [ ] Connect Flight Deck to the C runtime
-- [ ] Workload lifecycle management
-- [ ] Live CPU and memory monitoring
-- [ ] Network namespace management
-- [ ] Improved filesystem isolation
-- [ ] Capability restrictions and syscall filtering
-- [ ] Expanded testing and documentation
-
-## Security Disclaimer
-
-KESTREL is an educational and experimental project, not a production-ready container runtime.
-
-Its current isolation mechanisms are limited. In particular, `chroot` alone is not a complete security boundary. Additional hardening, including capability restrictions, syscall filtering, and stronger filesystem isolation, is required before considering it suitable for untrusted workloads.
-
-Run it only in an environment you control.
-
-## Project Goal
-
-KESTREL aims to explore how modern containerization works at the Linux kernel level by building a minimal runtime from the ground up.
-
-**Understand the kernel. Build the isolation. Control the workload.**
-
----
-
-*KESTREL — Lightweight Linux Workload Isolation.*
+- Stopping or restarting the backend ends all sandboxes and deletes their data. Export first.
+- Sandboxes are not persistent yet.
+- Container IPs and ports are reachable from the WSL host only.
+- Educational project: root plus chroot is not a security boundary.
