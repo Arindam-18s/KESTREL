@@ -1,6 +1,6 @@
 import express from "express";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomUUID, randomBytes } from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
@@ -340,6 +340,36 @@ function parseMemoryString(value) {
   return bytes >= MIN_MEMORY ? bytes : null;
 }
 
+/* ---------- MySQL sandboxes ---------- */
+
+// Each sandbox gets its own database, its own account (which can only use
+// that database), and its own random passwords. The name is validated
+// because it becomes part of SQL.
+function buildMysqlSandbox(name) {
+  const id = String(name ?? "").trim().toLowerCase();
+  if (!/^[a-z][a-z0-9]{1,15}$/.test(id)) {
+    return { error: "Sandbox name: 2 to 16 letters or digits, starting with a letter" };
+  }
+
+  const database = `${id}_db`;
+  const password = randomBytes(12).toString("hex");
+  const rootPassword = randomBytes(12).toString("hex");
+
+  return {
+    memory: "512M",
+    cpu: 50,
+    pids: 128,
+    port: 3306,
+    hostPort: 3306,
+    rootfs: path.join(ROOT, "images/mysql/rootfs"),
+    command: [
+      "/bin/sh", "/usr/local/bin/kestrel-sandbox",
+      database, id, password, rootPassword
+    ],
+    sandbox: { database, user: id, password, rootPassword }
+  };
+}
+
 /* ---------- API ---------- */
 
 app.get("/api/health", (req, res) => {
@@ -378,7 +408,11 @@ app.get("/api/workloads/:id/stats", (req, res) => {
 
 app.post("/api/workloads", (req, res) => {
   const { profile, name } = req.body;
-  const config = profiles[profile];
+  const config =
+    profile === "mysql-sandbox" ? buildMysqlSandbox(name) : profiles[profile];
+  if (config && config.error) {
+    return res.status(400).json({ success: false, error: config.error });
+  }
 
   if (!config) {
     return res.status(400).json({ success: false, error: "Unknown workload profile" });
@@ -421,6 +455,7 @@ app.post("/api/workloads", (req, res) => {
     hostPort,
     url: hostPort ? `http://localhost:${hostPort}` : null,
     overlayDir,
+    sandbox: config.sandbox ?? null,
     createdAt: new Date().toISOString(),
     stats: null,
     history: [],

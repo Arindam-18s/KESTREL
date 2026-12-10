@@ -240,6 +240,11 @@ static int net_up(pid_t pid, const char *ip, char *host_veth, size_t size) {
     snprintf(cmd, sizeof(cmd), "ip link set %s master %s", host_veth, BRIDGE);
     if (run_cmd(cmd) == -1) return -1;
 
+    /* Isolated bridge port: this container can reach the host and the
+       internet, but not the other containers on kbr0 */
+    snprintf(cmd, sizeof(cmd), "bridge link set dev %s isolated on", host_veth);
+    if (run_cmd(cmd) == -1) return -1;
+
     snprintf(cmd, sizeof(cmd), "ip link set %s up", host_veth);
     if (run_cmd(cmd) == -1) return -1;
 
