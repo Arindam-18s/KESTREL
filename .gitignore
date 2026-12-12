@@ -5,3 +5,4 @@ dashboard/dist/
 images/
 containers/
 logs/
+.env*

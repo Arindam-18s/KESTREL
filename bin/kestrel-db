@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""kestrel-db: throwaway, seeded MySQL databases from the terminal.
+
+Commands:
+  kestrel-db templates
+  kestrel-db up NAME [TEMPLATE] [--ttl MINUTES] [--env-file PATH]
+  kestrel-db ls
+  kestrel-db url NAME
+  kestrel-db export NAME [FILE]
+  kestrel-db down NAME
+"""
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+API = os.environ.get("KESTREL_API", "http://127.0.0.1:3001/api")
+
+
+def die(message):
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def call(method, path, body=None, raw=False):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        API + path, data=data, method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            payload = resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            message = json.loads(e.read()).get("error", e.reason)
+        except Exception:
+            message = e.reason
+        die(message)
+    except urllib.error.URLError:
+        die(f"cannot reach the KESTREL backend at {API}. Is server.js running?")
+    return payload if raw else json.loads(payload)
+
+
+def all_sandboxes():
+    return call("GET", "/sandboxes")["sandboxes"]
+
+
+def find(name):
+    for s in all_sandboxes():
+        if s["name"] == name and s["status"] != "stopping":
+            return s
+    die(f'no sandbox named "{name}". Run: kestrel-db ls')
+
+
+def database_url(s):
+    return f"mysql://{s['user']}:{s['password']}@127.0.0.1:{s['hostPort']}/{s['database']}"
+
+
+def minutes_left(iso):
+    dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    return max(0, int((dt - datetime.now(timezone.utc)).total_seconds() // 60))
+
+
+def cmd_templates(_):
+    for t in call("GET", "/templates")["templates"]:
+        print(f"{t['name']:<12} {t['description']}")
+
+
+def cmd_up(a):
+    created = call("POST", "/sandboxes",
+                   {"name": a.name, "template": a.template, "ttlMinutes": a.ttl})["sandbox"]
+    print(f"Starting {a.name} from the '{a.template}' template...", flush=True)
+
+    deadline = time.time() + 240
+    while time.time() < deadline:
+        cur = next((s for s in all_sandboxes() if s["id"] == created["id"]), None)
+        if cur is None:
+            die("sandbox stopped before it was ready. See the backend terminal")
+        if cur["status"] == "stopping":
+            die(f"sandbox stopped: {cur.get('stopReason') or 'unknown reason'}")
+        if cur["status"] == "ready":
+            url = database_url(cur)
+            print("Ready.\n")
+            print(f"DATABASE_URL={url}")
+            if a.env_file:
+                with open(a.env_file, "w") as f:
+                    f.write(f"DATABASE_URL={url}\n")
+                print(f"Wrote {a.env_file}")
+            return
+        time.sleep(2)
+    die("timed out waiting for the sandbox. Check: kestrel-db ls")
+
+
+def cmd_ls(_):
+    rows = all_sandboxes()
+    if not rows:
+        print("No sandboxes. Create one with: kestrel-db up NAME")
+        return
+    print(f"{'NAME':<16}{'TEMPLATE':<12}{'STATUS':<10}{'PORT':<7}EXPIRES")
+    for s in rows:
+        print(f"{s['name']:<16}{s['template']:<12}{s['status']:<10}"
+              f"{s['hostPort']:<7}in {minutes_left(s['expiresAt'])} min")
+
+
+def cmd_url(a):
+    print(database_url(find(a.name)))
+
+
+def cmd_export(a):
+    s = find(a.name)
+    data = call("GET", f"/sandboxes/{s['id']}/export", raw=True)
+    if a.file:
+        with open(a.file, "wb") as f:
+            f.write(data)
+        print(f"Wrote {a.file}")
+    else:
+        sys.stdout.buffer.write(data)
+
+
+def cmd_down(a):
+    s = find(a.name)
+    call("POST", f"/sandboxes/{s['id']}/stop")
+    print(f"Stopped and deleted {a.name}. Its data is gone; export first if you need it.")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="kestrel-db", description="Throwaway seeded MySQL databases.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("templates", help="list templates").set_defaults(fn=cmd_templates)
+    sub.add_parser("ls", help="list sandboxes").set_defaults(fn=cmd_ls)
+
+    up = sub.add_parser("up", help="create a sandbox and wait until it is ready")
+    up.add_argument("name")
+    up.add_argument("template", nargs="?", default="shop")
+    up.add_argument("--ttl", type=int, default=60, help="minutes until it expires (5 to 240)")
+    up.add_argument("--env-file", help="also write DATABASE_URL to this file")
+    up.set_defaults(fn=cmd_up)
+
+    sub.add_parser("url", help="print the connection URL").add_argument("name")
+    sub.choices["url"].set_defaults(fn=cmd_url)
+
+    ex = sub.add_parser("export", help="dump the database as SQL")
+    ex.add_argument("name")
+    ex.add_argument("file", nargs="?")
+    ex.set_defaults(fn=cmd_export)
+
+    sub.add_parser("down", help="stop and delete a sandbox").add_argument("name")
+    sub.choices["down"].set_defaults(fn=cmd_down)
+
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
