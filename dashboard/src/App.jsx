@@ -1,56 +1,43 @@
-import { useCallback, useEffect, useState } from "react";
-import Sandbox from "./Sandbox";
-import { C, panel, button, fmtBytes, fmtCores, Pill } from "./ui";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { T, Btn, StatusDot, Modal, Logo, field, mono, fmtBytes, fmtCores, uptime } from "./ui";
+import Detail from "./Detail";
 
-const api = (path, options) => fetch(`/api${path}`, options).then((r) => r.json());
-const TTL_OPTIONS = [5, 30, 60, 240];
+const SIZES = { mysql: "273 MB", python: "40 MB", node: "137 MB" };
+const TTLS = [5, 30, 60, 240];
+const GRID = "minmax(130px,0.9fr) minmax(180px,1.5fr) minmax(170px,1.2fr) 110px 120px 170px 110px";
+const lbl = { display: "grid", gap: 6, fontSize: 12, color: T.muted };
 
-function Bar({ label, total, used, reserved, format }) {
-  const t = total || 1;
-  const usedPct = Math.min(100, (used / t) * 100);
-  const reservedPct = Math.min(100 - usedPct, (Math.max(0, reserved - used) / t) * 100);
-  const free = Math.max(0, t - reserved);
-  return (
-    <div style={{ marginBottom: 14 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14 }}>
-        <strong>{label}</strong>
-        <span style={{ color: C.lime }}>{format(free)} free for new sandboxes</span>
-      </div>
-      <div style={{ display: "flex", height: 12, borderRadius: 6, overflow: "hidden", marginTop: 8, background: C.dark }}>
-        <div style={{ width: `${usedPct}%`, background: C.lime }} />
-        <div style={{ width: `${reservedPct}%`, background: C.amber }} />
-      </div>
-      <div style={{ fontSize: 12, opacity: 0.7, marginTop: 6 }}>
-        in use {format(used)} · reserved but idle {format(Math.max(0, reserved - used))} · host total {format(t)}
-      </div>
-    </div>
-  );
-}
+const getJSON = (path) => fetch(`/api${path}`).then((r) => r.json());
+const sendJSON = (method, path, body) =>
+  fetch(`/api${path}`, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined
+  }).then((r) => r.json());
 
-const input = {
-  background: C.dark,
-  color: C.ink,
-  border: `1px solid ${C.line}`,
-  borderRadius: 8,
-  padding: "8px 10px",
-  fontSize: 14
-};
+const randomName = () => `app${Math.floor(1000 + Math.random() * 9000)}`;
+
+const NAV = [
+  { id: "containers", label: "Containers", glyph: "▣" },
+  { id: "images", label: "Images", glyph: "◧" },
+  { id: "templates", label: "Templates", glyph: "▤" }
+];
 
 export default function App() {
+  const [view, setView] = useState("containers");
   const [sandboxes, setSandboxes] = useState([]);
-  const [templates, setTemplates] = useState([]);
   const [capacity, setCapacity] = useState(null);
+  const [engines, setEngines] = useState([]);
+  const [templates, setTemplates] = useState([]);
   const [online, setOnline] = useState(true);
-  const [name, setName] = useState("");
-  const [template, setTemplate] = useState("");
-  const [ttl, setTtl] = useState(60);
-  const [formMessage, setFormMessage] = useState(null);
-  const [creating, setCreating] = useState(false);
-  const [note, setNote] = useState(null);
+  const [query, setQuery] = useState("");
+  const [selectedId, setSelectedId] = useState(null);
+  const [runSpec, setRunSpec] = useState(null);
+  const [toast, setToast] = useState(null);
 
   const load = useCallback(async () => {
     try {
-      const [s, c] = await Promise.all([api("/sandboxes"), api("/capacity")]);
+      const [s, c] = await Promise.all([getJSON("/sandboxes"), getJSON("/capacity")]);
       setSandboxes(s.sandboxes ?? []);
       setCapacity(c.success ? c : null);
       setOnline(true);
@@ -60,171 +47,328 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    api("/templates")
-      .then((t) => {
-        setTemplates(t.templates ?? []);
-        setTemplate((cur) => cur || t.templates?.[0]?.name || "");
-      })
-      .catch(() => {});
+    getJSON("/engines").then((d) => setEngines(d.engines ?? [])).catch(() => {});
+    getJSON("/templates").then((d) => setTemplates(d.templates ?? [])).catch(() => {});
     load();
     const timer = setInterval(load, 2000);
     return () => clearInterval(timer);
   }, [load]);
 
-  async function createSandbox(body) {
-    setFormMessage(null);
-    const res = await api("/sandboxes", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    if (!res.success) setFormMessage(res.error);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const visible = useMemo(
+    () => sandboxes.filter((s) => s.name.includes(query.trim().toLowerCase())),
+    [sandboxes, query]
+  );
+  const selected = sandboxes.find((s) => s.id === selectedId) ?? null;
+  const running = sandboxes.filter((s) => s.status === "ready").length;
+
+  async function act(id, action, body) {
+    const res = await sendJSON("POST", `/sandboxes/${id}/${action}`, body);
+    if (!res.success) setToast({ kind: "error", text: res.error ?? "Request failed" });
     load();
     return res;
   }
 
-  async function submit(e) {
-    e.preventDefault();
-    setCreating(true);
-    try {
-      const res = await createSandbox({ name, template, ttlMinutes: ttl });
-      if (res.success) setName("");
-    } catch {
-      setFormMessage("Request failed");
-    } finally {
-      setCreating(false);
+  async function createSandbox(body) {
+    const res = await sendJSON("POST", "/sandboxes", body);
+    if (res.success) {
+      setToast({ kind: "ok", text: `Starting ${body.name}` });
+      setSelectedId(res.sandbox.id);
     }
-  }
-
-  async function quickLaunch(t) {
-    const base = t.name.replace(/[^a-z0-9]/g, "").slice(0, 10);
-    const suffix = Math.floor(1000 + Math.random() * 9000);
-    setNote(null);
-    try {
-      await createSandbox({ name: `${base}${suffix}`, template: t.name, ttlMinutes: ttl });
-    } catch {
-      setFormMessage("Request failed");
-    }
-  }
-
-  async function rightSizeAll() {
-    const ready = sandboxes.filter((s) => s.status === "ready");
-    let ok = 0;
-    for (const s of ready) {
-      const r = await api(`/sandboxes/${s.id}/right-size`, { method: "POST" });
-      if (r.success) ok++;
-    }
-    setNote(`Right-sized ${ok} of ${ready.length} ready sandboxes`);
     load();
+    return res;
   }
-
-  const readyCount = sandboxes.filter((s) => s.status === "ready").length;
 
   return (
-    <main style={{ maxWidth: 1180, margin: "0 auto", padding: 24 }}>
-      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 16, flexWrap: "wrap", marginBottom: 22 }}>
-        <div>
-          <h1 style={{ color: C.lime, margin: 0, fontSize: 30 }}>KESTREL Flight Deck</h1>
-          <p style={{ opacity: 0.7, margin: "6px 0 0" }}>
-            Disposable, seeded MySQL databases for local projects. Each has its own login, limits, and expiry.
-          </p>
+    <div style={{ display: "flex", minHeight: "100vh", background: T.bg, color: T.text }}>
+      <aside style={{
+        width: 200, background: T.side, borderRight: `1px solid ${T.line}`,
+        display: "flex", flexDirection: "column", padding: "18px 12px",
+        position: "sticky", top: 0, height: "100vh"
+      }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "4px 8px 22px" }}>
+          <Logo size={30} />
+          <strong style={{ letterSpacing: 1 }}>KESTREL</strong>
         </div>
-        <Pill text={online ? "Runtime connected" : "Runtime offline"} color={online ? C.lime : C.red} />
-      </header>
 
-      {!online && (
-        <p style={{ color: C.red }}>
-          Cannot reach the backend on port 3001. Start it in Terminal 1 with: cd backend && sudo $(which node) server.js
-        </p>
-      )}
-
-      <section style={{ ...panel, marginBottom: 18 }}>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
-          {templates.map((t) => (
-            <button key={t.name} style={button("ghost", creating)} disabled={creating} onClick={() => quickLaunch(t)}>
-              + {t.name}
-            </button>
-          ))}
-          <button
-            style={button("primary", readyCount === 0)}
-            disabled={readyCount === 0}
-            onClick={rightSizeAll}
-          >
-            Right-size everything
+        {NAV.map((n) => (
+          <button key={n.id} onClick={() => setView(n.id)} style={{
+            display: "flex", alignItems: "center", gap: 10,
+            background: view === n.id ? T.raised : "transparent",
+            color: view === n.id ? T.text : T.muted,
+            border: "none", borderRadius: 8, padding: "9px 10px", cursor: "pointer",
+            fontSize: 14, textAlign: "left", marginBottom: 4
+          }}>
+            <span style={{ color: T.blue }}>{n.glyph}</span>
+            {n.label}
           </button>
-          {note && <span style={{ alignSelf: "center", color: C.lime, fontSize: 13 }}>{note}</span>}
-        </div>
+        ))}
 
-        <form onSubmit={submit} style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
-          <label style={{ fontSize: 13 }}>
-            Name<br />
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="orders-test" style={{ ...input, width: 180 }} />
-          </label>
-          <label style={{ fontSize: 13 }}>
-            Template<br />
-            <select value={template} onChange={(e) => setTemplate(e.target.value)} style={{ ...input, width: 300 }}>
+        <div style={{ marginTop: "auto", padding: 8, fontSize: 12, color: online ? T.green : T.red }}>
+          ● {online ? "Runtime connected" : "Runtime offline"}
+        </div>
+      </aside>
+
+      <main style={{ flex: 1, minWidth: 0 }}>
+        <Banner
+          capacity={capacity}
+          running={running}
+          total={sandboxes.length}
+          onRun={() => setRunSpec({ engine: engines[0]?.id ?? "mysql", template: null })}
+        />
+
+        <div style={{ padding: "0 28px 48px" }}>
+          {!online && (
+            <p style={{ color: T.red, marginTop: 20 }}>
+              Cannot reach the backend on port 3001. Start it in terminal 1 with: cd backend &amp;&amp; sudo $(which node) server.js
+            </p>
+          )}
+
+          {view === "containers" && (
+            <>
+              <div style={{ display: "flex", gap: 12, alignItems: "center", margin: "22px 0 14px" }}>
+                <input
+                  placeholder="Search environments"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  style={{ ...field, maxWidth: 320 }}
+                />
+                <span style={{ color: T.muted, fontSize: 13 }}>{visible.length} shown</span>
+              </div>
+
+              <div style={{ border: `1px solid ${T.line}`, borderRadius: 10, overflow: "hidden", background: T.surface }}>
+                <div style={{
+                  display: "grid", gridTemplateColumns: GRID, padding: "10px 16px", fontSize: 11,
+                  color: T.muted, textTransform: "uppercase", letterSpacing: 1,
+                  borderBottom: `1px solid ${T.line}`, background: T.raised
+                }}>
+                  <span>Status</span><span>Name</span><span>Image</span><span>Ports</span>
+                  <span>Uptime</span><span>Usage</span><span></span>
+                </div>
+
+                {visible.length === 0 && (
+                  <div style={{ padding: 28, color: T.muted, fontSize: 14 }}>
+                    No environments yet. Click "New environment" to start one.
+                  </div>
+                )}
+
+                {visible.map((sb) => (
+                  <div key={sb.id} onClick={() => setSelectedId(sb.id)} style={{
+                    display: "grid", gridTemplateColumns: GRID, alignItems: "center",
+                    padding: "12px 16px", borderBottom: `1px solid ${T.line}`, cursor: "pointer",
+                    background: selectedId === sb.id ? T.raised : "transparent", fontSize: 13
+                  }}>
+                    <StatusDot status={sb.status} />
+                    <div>
+                      <div style={{ fontWeight: 700 }}>{sb.name}</div>
+                      <div style={{ ...mono, color: T.muted, marginTop: 2 }}>{sb.id.slice(0, 12)}</div>
+                    </div>
+                    <div>
+                      <div>{sb.label}</div>
+                      <div style={{ color: T.muted, fontSize: 12, marginTop: 2 }}>
+                        {sb.template ? `${sb.template} template` : sb.kind}
+                      </div>
+                    </div>
+                    <div style={mono}>{sb.hostPort} → {sb.containerPort}</div>
+                    <div style={{ color: T.muted }}>{uptime(sb.createdAt)}</div>
+                    <div style={{ fontSize: 12, color: T.muted, lineHeight: 1.6 }}>
+                      <div>CPU {Number(sb.stats?.cpuPercent ?? 0).toFixed(1)}%</div>
+                      <div>Mem {fmtBytes(sb.stats?.anonBytes)}</div>
+                    </div>
+                    <div style={{ textAlign: "right" }}>
+                      {sb.status !== "stopping" && (
+                        <Btn small kind="danger" onClick={(e) => { e.stopPropagation(); act(sb.id, "stop"); }}>
+                          Stop
+                        </Btn>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          {view === "images" && (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(280px,1fr))", gap: 14, marginTop: 22 }}>
+              {engines.length === 0 && <p style={{ color: T.muted }}>No engines found. Is the backend running?</p>}
+              {engines.map((e) => {
+                const count = sandboxes.filter((s) => s.engine === e.id && s.status === "ready").length;
+                return (
+                  <div key={e.id} style={{ background: T.surface, border: `1px solid ${T.line}`, borderRadius: 12, padding: 18 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <strong style={{ fontSize: 16 }}>{e.label}</strong>
+                      <span style={{ fontSize: 11, color: T.muted, border: `1px solid ${T.line}`, borderRadius: 999, padding: "2px 8px" }}>
+                        {e.kind}
+                      </span>
+                    </div>
+                    <div style={{ ...mono, color: T.muted, marginTop: 8 }}>{e.id}</div>
+                    <div style={{ marginTop: 14, fontSize: 13, color: T.muted }}>
+                      On disk {SIZES[e.id] ?? "—"} · extracted and trimmed
+                    </div>
+                    <div style={{ marginTop: 6, fontSize: 13, color: T.muted }}>{count} running</div>
+                    <div style={{ marginTop: 16 }}>
+                      <Btn kind="primary" onClick={() => setRunSpec({ engine: e.id, template: null })}>Run</Btn>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {view === "templates" && (
+            <div style={{ display: "grid", gap: 10, marginTop: 22 }}>
+              {templates.length === 0 && <p style={{ color: T.muted }}>No templates found in the templates folder.</p>}
               {templates.map((t) => (
-                <option key={t.name} value={t.name}>{t.name}: {t.description}</option>
+                <div key={t.name} style={{
+                  display: "flex", justifyContent: "space-between", alignItems: "center", gap: 16,
+                  background: T.surface, border: `1px solid ${T.line}`, borderRadius: 12, padding: 16
+                }}>
+                  <div>
+                    <div style={{ fontWeight: 700 }}>{t.name}</div>
+                    <div style={{ color: T.muted, fontSize: 13, marginTop: 4 }}>{t.description}</div>
+                  </div>
+                  <Btn kind="primary" onClick={() => setRunSpec({ engine: "mysql", template: t.name })}>
+                    Run MySQL with this
+                  </Btn>
+                </div>
               ))}
-            </select>
-          </label>
-          <label style={{ fontSize: 13 }}>
-            Expires after<br />
-            <select value={ttl} onChange={(e) => setTtl(Number(e.target.value))} style={{ ...input, width: 120 }}>
-              {TTL_OPTIONS.map((m) => (
-                <option key={m} value={m}>{m >= 60 ? `${m / 60} h` : `${m} min`}</option>
-              ))}
-            </select>
-          </label>
-          <button type="submit" disabled={creating || !name || !template} style={{ ...button("primary", creating || !name || !template), padding: "9px 16px" }}>
-            {creating ? "Creating…" : "Create sandbox"}
-          </button>
-          {formMessage && <div style={{ width: "100%", color: C.red, fontSize: 13 }}>{formMessage}</div>}
-        </form>
-      </section>
+            </div>
+          )}
+        </div>
+      </main>
 
-      {capacity && (
-        <section style={{ ...panel, marginBottom: 18 }}>
-          <div style={{ fontSize: 13, opacity: 0.7, marginBottom: 12 }}>
-            Host capacity · {capacity.sandboxes} running sandboxes
-          </div>
-          <Bar
-            label="CPU"
-            total={capacity.host.cpus * 100}
-            used={capacity.used.cpuPercent}
-            reserved={capacity.reserved.cpuPercent}
-            format={fmtCores}
-          />
-          <Bar
-            label="Memory"
-            total={capacity.host.memoryBytes}
-            used={capacity.used.memoryBytes}
-            reserved={capacity.reserved.memoryBytes}
-            format={fmtBytes}
-          />
-        </section>
+      {selected && <Detail sb={selected} act={act} onClose={() => setSelectedId(null)} />}
+
+      {runSpec && (
+        <RunDialog
+          engines={engines}
+          templates={templates}
+          initial={runSpec}
+          onClose={() => setRunSpec(null)}
+          onCreate={createSandbox}
+        />
       )}
 
-      {sandboxes.length === 0 ? (
-        <p style={{ opacity: 0.7 }}>
-          No sandboxes yet. Pick a template above. A sandbox is ready in about 10 to 60 seconds.
-        </p>
-      ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(440px, 1fr))", gap: 16 }}>
-          {sandboxes.map((sb) => (
-            <Sandbox key={sb.id} sb={sb} onChanged={load} />
-          ))}
+      {toast && (
+        <div style={{
+          position: "fixed", bottom: 22, left: "50%", transform: "translateX(-50%)",
+          background: T.raised, border: `1px solid ${toast.kind === "error" ? T.red : T.green}`,
+          color: toast.kind === "error" ? T.red : T.text, borderRadius: 10,
+          padding: "10px 16px", fontSize: 13, zIndex: 60, boxShadow: "0 12px 30px rgba(0,0,0,0.4)"
+        }}>
+          {toast.text}
         </div>
       )}
+    </div>
+  );
+}
 
-      <section style={{ ...panel, marginTop: 24 }}>
-        <h3 style={{ color: C.lime, marginTop: 0 }}>Using a sandbox in a project</h3>
-        <p style={{ opacity: 0.8, fontSize: 14, lineHeight: 1.5 }}>
-          Copy the JDBC URL from a ready sandbox into your app's config. Each sandbox has its own login, and that login
-          can only see its own database. The database is deleted when the sandbox expires or you stop it, so export it
-          first if you want to keep it.
-        </p>
-      </section>
-    </main>
+function Banner({ capacity, running, total, onRun }) {
+  const host = capacity?.host;
+  const tiles = [
+    ["Running", `${running} of ${total}`],
+    ["CPU reserved", capacity ? `${fmtCores(capacity.reserved.cpuPercent)} of ${host.cpus}` : "—"],
+    ["Memory reserved", capacity ? `${fmtBytes(capacity.reserved.memoryBytes)} of ${fmtBytes(host.memoryBytes)}` : "—"],
+    ["Memory in use", capacity ? fmtBytes(capacity.used.memoryBytes) : "—"]
+  ];
+  return (
+    <header style={{
+      background: "linear-gradient(120deg,#ffffff 0%,#ebe7ff 50%,#e2f1ff 100%)",
+      borderBottom: `1px solid ${T.line}`, padding: "18px 28px"
+    }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 20, flexWrap: "wrap" }}>
+        <div>
+          <div style={{ fontSize: 11, letterSpacing: 2.5, color: T.brand, fontWeight: 700 }}>KESTREL RUNTIME</div>
+          <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>Disposable environments, on your machine</div>
+          <div style={{ color: T.muted, fontSize: 13, marginTop: 4 }}>
+            Isolated databases and web servers, each with its own limits, network, and expiry.
+          </div>
+        </div>
+        <Btn kind="brand" onClick={onRun}>+ New environment</Btn>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))", gap: 10, marginTop: 14 }}>
+        {tiles.map(([k, v]) => (
+          <div key={k} style={{ background: "#ffffffd9", border: `1px solid ${T.line}`, borderRadius: 10, padding: "9px 12px" }}>
+            <div style={{ fontSize: 10, color: T.muted, textTransform: "uppercase", letterSpacing: 1 }}>{k}</div>
+            <div style={{ fontSize: 15, fontWeight: 700, marginTop: 3 }}>{v}</div>
+          </div>
+        ))}
+      </div>
+    </header>
+  );
+}
+
+function RunDialog({ engines, templates, initial, onClose, onCreate }) {
+  const [engine, setEngine] = useState(initial.engine);
+  const [template, setTemplate] = useState(initial.template ?? templates[0]?.name ?? "shop");
+  const [name, setName] = useState(randomName);
+  const [ttl, setTtl] = useState(60);
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const eng = engines.find((e) => e.id === engine);
+
+  async function submit(ev) {
+    ev?.preventDefault?.();
+    setBusy(true);
+    setError(null);
+    const body = { engine, name: name.trim().toLowerCase(), ttlMinutes: ttl };
+    if (eng?.templates) body.template = template;
+    const res = await onCreate(body);
+    setBusy(false);
+    if (res.success) onClose();
+    else setError(res.error);
+  }
+
+  return (
+    <Modal title="New environment" onClose={onClose}>
+      <form onSubmit={submit} style={{ display: "grid", gap: 14 }}>
+        <label style={lbl}>
+          Engine
+          <select value={engine} onChange={(e) => setEngine(e.target.value)} style={field}>
+            {engines.map((e) => <option key={e.id} value={e.id}>{e.label}</option>)}
+          </select>
+        </label>
+
+        <label style={lbl}>
+          Name (letters and digits, starting with a letter)
+          <input value={name} onChange={(e) => setName(e.target.value)} style={field} />
+        </label>
+
+        {eng?.templates && (
+          <label style={lbl}>
+            Seed template
+            <select value={template} onChange={(e) => setTemplate(e.target.value)} style={field}>
+              {templates.map((t) => (
+                <option key={t.name} value={t.name}>{t.name} · {t.description}</option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        <label style={lbl}>
+          Expires after
+          <select value={ttl} onChange={(e) => setTtl(Number(e.target.value))} style={field}>
+            {TTLS.map((m) => (
+              <option key={m} value={m}>{m >= 60 ? `${m / 60} hour${m > 60 ? "s" : ""}` : `${m} minutes`}</option>
+            ))}
+          </select>
+        </label>
+
+        {error && <div style={{ color: T.red, fontSize: 13 }}>{error}</div>}
+
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+          <Btn onClick={onClose}>Cancel</Btn>
+          <Btn kind="primary" disabled={busy || !name} onClick={submit}>
+            {busy ? "Starting…" : "Run"}
+          </Btn>
+        </div>
+      </form>
+    </Modal>
   );
 }
