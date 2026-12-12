@@ -108,7 +108,14 @@ def cmd_ls(_):
 
 
 def cmd_url(a):
-    print(database_url(find(a.name)))
+    s = find(a.name)
+    if not a.jdbc:
+        print(database_url(s))
+        return
+    url = s["jdbcUrl"]
+    if a.host:
+        url = url.replace("127.0.0.1", a.host)
+    print(url)
 
 
 def cmd_export(a):
@@ -142,8 +149,11 @@ def main():
     up.add_argument("--env-file", help="also write DATABASE_URL to this file")
     up.set_defaults(fn=cmd_up)
 
-    sub.add_parser("url", help="print the connection URL").add_argument("name")
-    sub.choices["url"].set_defaults(fn=cmd_url)
+    url = sub.add_parser("url", help="print the connection string")
+    url.add_argument("name")
+    url.add_argument("--jdbc", action="store_true", help="print the JDBC URL for Java apps")
+    url.add_argument("--host", help="replace 127.0.0.1, e.g. with your WSL IP for Windows apps")
+    url.set_defaults(fn=cmd_url)
 
     ex = sub.add_parser("export", help="dump the database as SQL")
     ex.add_argument("name")

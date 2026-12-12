@@ -4,6 +4,7 @@ import { randomUUID, randomBytes } from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
+import net from "node:net";
 
 const PORT = 3001;
 const ROOT = path.resolve("..");
@@ -85,20 +86,34 @@ function ensureBridge() {
   ensureRule("filter", "FORWARD", ["-o", BRIDGE, "-j", "ACCEPT"]);
 }
 
-function publishRules(s) {
-  const to = `${s.ip}:${CONTAINER_PORT}`;
-  const port = String(s.hostPort);
-  return [
-    ["nat", "PREROUTING", ["-p", "tcp", "--dport", port, "-j", "DNAT", "--to-destination", to]],
-    ["nat", "OUTPUT", ["-p", "tcp", "-d", "127.0.0.1", "--dport", port, "-j", "DNAT", "--to-destination", to]],
-    ["filter", "FORWARD", ["-p", "tcp", "-d", s.ip, "--dport", String(CONTAINER_PORT), "-j", "ACCEPT"]]
-  ];
+/* Each sandbox gets a TCP proxy on 127.0.0.1:<port> that forwards to its
+   container. WSL forwards localhost ports to Windows, so Windows apps can use
+   the same URL as WSL apps. */
+const proxies = new Map();
+
+function startProxy(s) {
+  const server = net.createServer((client) => {
+    const upstream = net.connect(CONTAINER_PORT, s.ip);
+    const close = () => { client.destroy(); upstream.destroy(); };
+    client.on("error", close);
+    upstream.on("error", close);
+    client.on("close", close);
+    upstream.on("close", close);
+    client.pipe(upstream);
+    upstream.pipe(client);
+  });
+  server.on("error", (e) => {
+    s.error = `Port ${s.hostPort} is not available: ${e.message}`;
+  });
+  server.listen(s.hostPort, "127.0.0.1");
+  proxies.set(s.id, server);
 }
 
-function setPublish(s, add) {
-  for (const [table, chain, rule] of publishRules(s)) {
-    if (add) ensureRule(table, chain, rule);
-    else spawnSync("iptables", ["-t", table, "-D", chain, ...rule]);
+function stopProxy(s) {
+  const server = proxies.get(s.id);
+  if (server) {
+    server.close();
+    proxies.delete(s.id);
   }
 }
 
@@ -229,11 +244,7 @@ function createSandbox({ name, template, ttlMinutes }) {
   fs.closeSync(logFd);
   sandbox.pid = child.pid;
 
-  try {
-    setPublish(sandbox, true);
-  } catch (e) {
-    sandbox.error = `Port mapping failed: ${e.message}`;
-  }
+  startProxy(sandbox);
 
   child.on("error", (err) => {
     console.error(`[KESTREL] Could not start sandbox "${id}":`, err.message);
@@ -256,7 +267,7 @@ function createSandbox({ name, template, ttlMinutes }) {
 function teardown(s) {
   if (s.cleanedUp) return;
   s.cleanedUp = true;
-  try { setPublish(s, false); } catch {}
+  stopProxy(s);
   safeRemove(s.overlayDir);
   safeRemove(s.logPath);
   sandboxes.delete(s.id);
@@ -364,6 +375,13 @@ function rightSizeTargets(s) {
 
 /* ---------- views ---------- */
 
+// JDBC URL for Java apps. The login is in the URL, so one line works in any
+// project. The two options let Connector/J talk to MySQL 8 without TLS on localhost.
+function jdbcUrl(s) {
+  return `jdbc:mysql://127.0.0.1:${s.hostPort}/${s.database}?user=${s.user}&password=${s.password}&useSSL=false&allowPublicKeyRetrieval=true`;
+}
+
+
 function publicView(s) {
   return {
     id: s.id,
@@ -377,6 +395,8 @@ function publicView(s) {
     database: s.database,
     user: s.user,
     password: s.password,
+    jdbcUrl: jdbcUrl(s),
+    jdbcBase: `jdbc:mysql://127.0.0.1:${s.hostPort}/${s.database}?useSSL=false&allowPublicKeyRetrieval=true`,
     createdAt: new Date(s.createdMs).toISOString(),
     expiresAt: new Date(s.expiresMs).toISOString(),
     maxExpiresAt: new Date(s.createdMs + MAX_LIFETIME_MIN * 60000).toISOString(),
@@ -546,6 +566,31 @@ app.post("/api/sandboxes/:id/stop", (req, res) => {
   stopSandbox(s, "stopped by user");
   res.json({ success: true });
 });
+
+/* ---------- connection broker ----------
+   Apps ask for a connection when they need one. A recreated or restarted
+   sandbox is found by name, so no project config holds a stale password. */
+function mysqlUrl(s) {
+  return `mysql://${s.user}:${s.password}@127.0.0.1:${s.hostPort}/${s.database}?allowPublicKeyRetrieval=true`;
+}
+
+function connectionHandler(format) {
+  return (req, res) => {
+    const name = req.params.name;
+    const s = [...sandboxes.values()].find((x) => x.name === name && isActive(x));
+    if (!s) {
+      return res.status(404).type("text/plain").send(`no sandbox named "${name}"\n`);
+    }
+    if (s.status !== "ready") {
+      return res.status(503).type("text/plain").send(`${s.status}\n`);
+    }
+    const value = format === "jdbc" ? jdbcUrl(s) : mysqlUrl(s);
+    res.type("text/plain").send(`${value}\n`);
+  };
+}
+
+app.get("/api/connect/:name/jdbc", connectionHandler("jdbc"));
+app.get("/api/connect/:name/url", connectionHandler("url"));
 
 /* ---------- startup ---------- */
 

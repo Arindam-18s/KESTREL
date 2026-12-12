@@ -1,20 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import Sandbox, { fmtBytes } from "./Sandbox";
-
-const C = { panel: "#14262a", line: "#2b4a50", lime: "#b8d94b", amber: "#f0c24b", red: "#ff6b6b", dark: "#0d1a1d" };
-const TTL_OPTIONS = [5, 30, 60, 240];
+import Sandbox from "./Sandbox";
+import { C, panel, button, fmtBytes, fmtCores, Pill } from "./ui";
 
 const api = (path, options) => fetch(`/api${path}`, options).then((r) => r.json());
-
-const panel = { background: C.panel, border: `1px solid ${C.line}`, borderRadius: 14, padding: 18 };
-
-const fmtCores = (percent) => `${(percent / 100).toFixed(2)} cores`;
+const TTL_OPTIONS = [5, 30, 60, 240];
 
 function Bar({ label, total, used, reserved, format }) {
-  const safeTotal = total || 1;
-  const usedPct = Math.min(100, (used / safeTotal) * 100);
-  const reservedPct = Math.min(100 - usedPct, (Math.max(0, reserved - used) / safeTotal) * 100);
-  const free = Math.max(0, safeTotal - reserved);
+  const t = total || 1;
+  const usedPct = Math.min(100, (used / t) * 100);
+  const reservedPct = Math.min(100 - usedPct, (Math.max(0, reserved - used) / t) * 100);
+  const free = Math.max(0, t - reserved);
   return (
     <div style={{ marginBottom: 14 }}>
       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14 }}>
@@ -26,11 +21,20 @@ function Bar({ label, total, used, reserved, format }) {
         <div style={{ width: `${reservedPct}%`, background: C.amber }} />
       </div>
       <div style={{ fontSize: 12, opacity: 0.7, marginTop: 6 }}>
-        in use {format(used)} · reserved but idle {format(Math.max(0, reserved - used))} · host total {format(safeTotal)}
+        in use {format(used)} · reserved but idle {format(Math.max(0, reserved - used))} · host total {format(t)}
       </div>
     </div>
   );
 }
+
+const input = {
+  background: C.dark,
+  color: C.ink,
+  border: `1px solid ${C.line}`,
+  borderRadius: 8,
+  padding: "8px 10px",
+  fontSize: 14
+};
 
 export default function App() {
   const [sandboxes, setSandboxes] = useState([]);
@@ -42,6 +46,7 @@ export default function App() {
   const [ttl, setTtl] = useState(60);
   const [formMessage, setFormMessage] = useState(null);
   const [creating, setCreating] = useState(false);
+  const [note, setNote] = useState(null);
 
   const load = useCallback(async () => {
     try {
@@ -58,7 +63,7 @@ export default function App() {
     api("/templates")
       .then((t) => {
         setTemplates(t.templates ?? []);
-        setTemplate((current) => current || t.templates?.[0]?.name || "");
+        setTemplate((cur) => cur || t.templates?.[0]?.name || "");
       })
       .catch(() => {});
     load();
@@ -66,19 +71,24 @@ export default function App() {
     return () => clearInterval(timer);
   }, [load]);
 
-  async function create(e) {
+  async function createSandbox(body) {
+    setFormMessage(null);
+    const res = await api("/sandboxes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (!res.success) setFormMessage(res.error);
+    load();
+    return res;
+  }
+
+  async function submit(e) {
     e.preventDefault();
     setCreating(true);
-    setFormMessage(null);
     try {
-      const res = await api("/sandboxes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, template, ttlMinutes: ttl })
-      });
+      const res = await createSandbox({ name, template, ttlMinutes: ttl });
       if (res.success) setName("");
-      else setFormMessage(res.error);
-      load();
     } catch {
       setFormMessage("Request failed");
     } finally {
@@ -86,74 +96,95 @@ export default function App() {
     }
   }
 
-  const input = {
-    background: C.dark,
-    color: "#e8f0d0",
-    border: `1px solid ${C.line}`,
-    borderRadius: 8,
-    padding: "8px 10px",
-    fontSize: 14
-  };
+  async function quickLaunch(t) {
+    const base = t.name.replace(/[^a-z0-9]/g, "").slice(0, 10);
+    const suffix = Math.floor(1000 + Math.random() * 9000);
+    setNote(null);
+    try {
+      await createSandbox({ name: `${base}${suffix}`, template: t.name, ttlMinutes: ttl });
+    } catch {
+      setFormMessage("Request failed");
+    }
+  }
+
+  async function rightSizeAll() {
+    const ready = sandboxes.filter((s) => s.status === "ready");
+    let ok = 0;
+    for (const s of ready) {
+      const r = await api(`/sandboxes/${s.id}/right-size`, { method: "POST" });
+      if (r.success) ok++;
+    }
+    setNote(`Right-sized ${ok} of ${ready.length} ready sandboxes`);
+    load();
+  }
+
+  const readyCount = sandboxes.filter((s) => s.status === "ready").length;
 
   return (
-    <main style={{ maxWidth: 1120, margin: "0 auto", padding: 24 }}>
-      <header style={{ marginBottom: 20 }}>
-        <h1 style={{ color: C.lime, margin: 0 }}>KESTREL · MySQL sandboxes</h1>
-        <p style={{ opacity: 0.7, margin: "6px 0 0" }}>
-          Disposable, isolated MySQL databases. Each has its own login, memory limit, and expiry.
-        </p>
+    <main style={{ maxWidth: 1180, margin: "0 auto", padding: 24 }}>
+      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 16, flexWrap: "wrap", marginBottom: 22 }}>
+        <div>
+          <h1 style={{ color: C.lime, margin: 0, fontSize: 30 }}>KESTREL Flight Deck</h1>
+          <p style={{ opacity: 0.7, margin: "6px 0 0" }}>
+            Disposable, seeded MySQL databases for local projects. Each has its own login, limits, and expiry.
+          </p>
+        </div>
+        <Pill text={online ? "Runtime connected" : "Runtime offline"} color={online ? C.lime : C.red} />
       </header>
 
-      {!online && <p style={{ color: C.red }}>Cannot reach the KESTREL backend on port 3001.</p>}
+      {!online && (
+        <p style={{ color: C.red }}>
+          Cannot reach the backend on port 3001. Start it in Terminal 1 with: cd backend && sudo $(which node) server.js
+        </p>
+      )}
 
-      <form onSubmit={create} style={{ ...panel, display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 20 }}>
-        <label style={{ fontSize: 13 }}>
-          Name<br />
-          <input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="orders-test"
-            style={{ ...input, width: 180 }}
-          />
-        </label>
-        <label style={{ fontSize: 13 }}>
-          Template<br />
-          <select value={template} onChange={(e) => setTemplate(e.target.value)} style={{ ...input, width: 300 }}>
-            {templates.map((t) => (
-              <option key={t.name} value={t.name}>
-                {t.name}: {t.description}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label style={{ fontSize: 13 }}>
-          Expires after<br />
-          <select value={ttl} onChange={(e) => setTtl(Number(e.target.value))} style={{ ...input, width: 120 }}>
-            {TTL_OPTIONS.map((m) => (
-              <option key={m} value={m}>{m >= 60 ? `${m / 60} h` : `${m} min`}</option>
-            ))}
-          </select>
-        </label>
-        <button
-          type="submit"
-          disabled={creating || !name || !template}
-          style={{
-            background: C.lime,
-            color: "#101d20",
-            border: "none",
-            borderRadius: 8,
-            padding: "9px 16px",
-            fontWeight: 700,
-            cursor: "pointer"
-          }}
-        >
-          {creating ? "Creating…" : "Create sandbox"}
-        </button>
-        {formMessage && <div style={{ width: "100%", color: C.red, fontSize: 13 }}>{formMessage}</div>}
-      </form>
+      <section style={{ ...panel, marginBottom: 18 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
+          {templates.map((t) => (
+            <button key={t.name} style={button("ghost", creating)} disabled={creating} onClick={() => quickLaunch(t)}>
+              + {t.name}
+            </button>
+          ))}
+          <button
+            style={button("primary", readyCount === 0)}
+            disabled={readyCount === 0}
+            onClick={rightSizeAll}
+          >
+            Right-size everything
+          </button>
+          {note && <span style={{ alignSelf: "center", color: C.lime, fontSize: 13 }}>{note}</span>}
+        </div>
+
+        <form onSubmit={submit} style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+          <label style={{ fontSize: 13 }}>
+            Name<br />
+            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="orders-test" style={{ ...input, width: 180 }} />
+          </label>
+          <label style={{ fontSize: 13 }}>
+            Template<br />
+            <select value={template} onChange={(e) => setTemplate(e.target.value)} style={{ ...input, width: 300 }}>
+              {templates.map((t) => (
+                <option key={t.name} value={t.name}>{t.name}: {t.description}</option>
+              ))}
+            </select>
+          </label>
+          <label style={{ fontSize: 13 }}>
+            Expires after<br />
+            <select value={ttl} onChange={(e) => setTtl(Number(e.target.value))} style={{ ...input, width: 120 }}>
+              {TTL_OPTIONS.map((m) => (
+                <option key={m} value={m}>{m >= 60 ? `${m / 60} h` : `${m} min`}</option>
+              ))}
+            </select>
+          </label>
+          <button type="submit" disabled={creating || !name || !template} style={{ ...button("primary", creating || !name || !template), padding: "9px 16px" }}>
+            {creating ? "Creating…" : "Create sandbox"}
+          </button>
+          {formMessage && <div style={{ width: "100%", color: C.red, fontSize: 13 }}>{formMessage}</div>}
+        </form>
+      </section>
 
       {capacity && (
-        <div style={{ ...panel, marginBottom: 20 }}>
+        <section style={{ ...panel, marginBottom: 18 }}>
           <div style={{ fontSize: 13, opacity: 0.7, marginBottom: 12 }}>
             Host capacity · {capacity.sandboxes} running sandboxes
           </div>
@@ -171,20 +202,29 @@ export default function App() {
             reserved={capacity.reserved.memoryBytes}
             format={fmtBytes}
           />
-        </div>
+        </section>
       )}
 
       {sandboxes.length === 0 ? (
         <p style={{ opacity: 0.7 }}>
-          No sandboxes yet. Create one above. It takes about 10 to 60 seconds to start.
+          No sandboxes yet. Pick a template above. A sandbox is ready in about 10 to 60 seconds.
         </p>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(420px, 1fr))", gap: 16 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(440px, 1fr))", gap: 16 }}>
           {sandboxes.map((sb) => (
             <Sandbox key={sb.id} sb={sb} onChanged={load} />
           ))}
         </div>
       )}
+
+      <section style={{ ...panel, marginTop: 24 }}>
+        <h3 style={{ color: C.lime, marginTop: 0 }}>Using a sandbox in a project</h3>
+        <p style={{ opacity: 0.8, fontSize: 14, lineHeight: 1.5 }}>
+          Copy the JDBC URL from a ready sandbox into your app's config. Each sandbox has its own login, and that login
+          can only see its own database. The database is deleted when the sandbox expires or you stop it, so export it
+          first if you want to keep it.
+        </p>
+      </section>
     </main>
   );
 }
