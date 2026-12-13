@@ -151,6 +151,7 @@ struct container_args {
     int gate_fd;
     char *rootfs;
     char *overlay_dir;
+    char *bind_src;
 };
 
 /* PID of the container's init process, used by the signal handler */
@@ -343,6 +344,15 @@ int container_main(void *arg) {
             perror("mount overlay");
             return 1;
         }
+        if (args->bind_src) {
+            char target[600];
+            snprintf(target, sizeof(target), "%s/work", merged);
+            mkdir(target, 0755);
+            if (mount(args->bind_src, target, NULL, MS_BIND, NULL) == -1) {
+                perror("bind workspace");
+                return 1;
+            }
+        }
         if (chroot(merged) == -1) {
             perror("chroot");
             return 1;
@@ -384,6 +394,7 @@ int main(int argc, char *argv[]) {
     int host_network = 0;
     char *rootfs = ROOTFS;
     char *overlay_dir = NULL;
+    char *bind_src = NULL;
     char *container_ip = NULL;
     char host_veth[32] = "";
 
@@ -466,6 +477,13 @@ int main(int argc, char *argv[]) {
             rootfs = argv[command_index];
         }
 
+        else if (strcmp(argv[command_index], "--bind") == 0) {
+            if (++command_index >= argc) {
+                fprintf(stderr, "Missing bind path\n");
+                return 1;
+            }
+            bind_src = argv[command_index];
+        }
         else if (strcmp(argv[command_index], "--overlay") == 0) {
             if (++command_index >= argc) {
                 fprintf(stderr, "Missing overlay path\n");
@@ -508,7 +526,8 @@ int main(int argc, char *argv[]) {
         .command = &argv[command_index],
         .gate_fd = gate[0],
         .rootfs = rootfs,
-        .overlay_dir = overlay_dir
+        .overlay_dir = overlay_dir,
+        .bind_src = bind_src
     };
 
     char *stack = malloc(STACK_SIZE);

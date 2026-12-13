@@ -45,7 +45,7 @@ IMAGES = {
     "node": ["usr/local/bin/node"],
 }
 
-SANDBOX_PORTS = {3306: "mysql", 5432: "postgres", 8000: "python", 3000: "node"}
+SANDBOX_PORTS = {3306: "mysql", 15432: "postgres", 8000: "python", 3000: "node"}
 
 results = []
 

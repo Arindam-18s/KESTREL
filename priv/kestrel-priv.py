@@ -26,6 +26,12 @@ ROOT = Path(CONFIG["root"])
 CONTAINERS = ROOT / "containers"
 LOGS = ROOT / "logs"
 ENGINES = CONFIG["engines"]
+OWNER_UID = int(CONFIG.get("owner", {}).get("uid", -1))
+OWNER_GID = int(CONFIG.get("owner", {}).get("gid", -1))
+WORKSPACE_ROOTS = [Path(os.path.realpath(p)) for p in CONFIG.get("workspaceRoots", [])]
+DENY_PARTS = {".ssh", ".gnupg", ".aws", ".kube"}
+DENY_TREES = [Path(p) for p in ("/etc", "/root", "/proc", "/sys", "/dev", "/boot", "/usr",
+                                 "/var", "/bin", "/sbin", "/lib", "/lib64", "/run", "/snap", "/opt")]
 CGROUP = Path("/sys/fs/cgroup")
 BRIDGE = "kbr0"
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -136,6 +142,28 @@ def cmd_cleanup(_):
     print(killed)
 
 
+def validate_workspace(raw, uid, gid):
+    if not Path(raw).is_absolute():
+        die("workspace must be an absolute path")
+    if uid != OWNER_UID or gid != OWNER_GID or uid == 0:
+        die("uid and gid must be the owner of this KESTREL installation")
+    real = Path(os.path.realpath(raw))
+    if not real.is_dir():
+        die("workspace is not a folder")
+    if real == Path("/"):
+        die("workspace cannot be the filesystem root")
+    if not any(real == r or r in real.parents for r in WORKSPACE_ROOTS):
+        die("workspace is outside the folders allowed at install time")
+    for tree in DENY_TREES:
+        if real == tree or tree in real.parents:
+            die(f"workspace cannot be inside {tree}")
+    if DENY_PARTS.intersection(real.parts):
+        die("workspace cannot be a credentials folder")
+    if os.stat(real).st_uid != uid:
+        die("workspace must belong to you")
+    return real
+
+
 def cmd_start(a):
     eng = ENGINES.get(a.engine)
     if eng is None:
@@ -161,20 +189,30 @@ def cmd_start(a):
     in_range(a.cpu, 1, 1000, "cpu")
     in_range(a.pids, 1, 4096, "pids")
 
-    values = {"{database}": None, "{user}": None, "{password}": None, "{rootPassword}": None}
+    values = {}
     if eng["kind"] == "database":
         if a.database != f"{a.name}_db" or a.user != a.name:
             die("database must be <name>_db and user must be <name>")
         if not (HEX24.fullmatch(a.password or "") and HEX24.fullmatch(a.root_password or "")):
             die("passwords must be 24 hex characters")
-        values = {"{database}": a.database, "{user}": a.user,
-                  "{password}": a.password, "{rootPassword}": a.root_password}
-    command = [values[p] if p in values else p for p in eng["command"]]
+        values.update({"{database}": a.database, "{user}": a.user,
+                       "{password}": a.password, "{rootPassword}": a.root_password})
 
+    bind_args = []
+    if eng.get("workspace"):
+        if not a.bind:
+            die("this engine needs --bind WORKSPACE, --uid and --gid")
+        real = validate_workspace(a.bind, a.uid, a.gid)
+        values.update({"{uid}": str(a.uid), "{gid}": str(a.gid)})
+        bind_args = ["--bind", str(real)]
+    elif a.bind:
+        die("this engine does not take a workspace")
+
+    command = [values.get(p, p) for p in eng["command"]]
     argv = [str(RUNTIME), "run",
             "--memory", f"{a.memory_mb}M", "--cpu", str(a.cpu), "--pids", str(a.pids),
             "--ip", a.ip, "--rootfs", str(ROOT / eng["rootfs"]), "--overlay", str(overlay),
-            *command]
+            *bind_args, *command]
     with open(log, "ab") as out:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                                 start_new_session=True, cwd="/")
@@ -257,6 +295,9 @@ def main():
     s.add_argument("--user")
     s.add_argument("--password")
     s.add_argument("--root-password")
+    s.add_argument("--bind")
+    s.add_argument("--uid", type=int)
+    s.add_argument("--gid", type=int)
     s.set_defaults(fn=cmd_start)
 
     g = sub.add_parser("signal")

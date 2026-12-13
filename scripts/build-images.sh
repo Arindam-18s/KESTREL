@@ -8,16 +8,18 @@ cd "$(dirname "$0")/.."
 FRESH=0
 [ "${1:-}" = "--fresh" ] && FRESH=1
 
-ENGINE_IMAGES="mysql python node postgres"
+ENGINE_IMAGES="mysql python node postgres datascience"
 
 declare -A SOURCE=(
   [mysql]=mysql:8.0
   [python]=python:3.12-alpine
   [node]=node:22-alpine
   [postgres]=postgres:16-alpine
+  [datascience]=python:3.12-alpine
 )
 
-for need in engines/mysql/kestrel-sandbox engines/postgres/kestrel-sandbox engines/postgres/kestrel-drop.c; do
+for need in engines/mysql/kestrel-sandbox engines/postgres/kestrel-sandbox \
+            engines/postgres/kestrel-drop.c engines/datascience/server.py engines/datascience/kestrel-ds; do
   [ -f "$need" ] || { echo "missing $need"; exit 1; }
 done
 
@@ -77,6 +79,23 @@ trim_postgres() {
   prune_names "$r/usr/local/lib" '*.a'
 }
 
+# Packages are downloaded on the host as musl (Alpine) wheels, so nothing runs
+# inside the image while it is built.
+add_datascience_packages() {
+  local dest=$1 stage
+  python3 -m pip --version > /dev/null 2>&1 || { echo "install pip: sudo apt-get install -y python3-pip"; exit 1; }
+  stage=$(mktemp -d)
+  echo "   downloading numpy, pandas, matplotlib (Alpine wheels)"
+  python3 -m pip install --quiet --break-system-packages --target "$stage" \
+    --platform musllinux_1_2_x86_64 --implementation cp --python-version 3.12 --abi cp312 \
+    --only-binary=:all: numpy pandas matplotlib
+  sudo rm -rf "$dest/opt/ds"
+  sudo mkdir -p "$dest/opt/ds"
+  sudo cp -a "$stage" "$dest/opt/ds/site"
+  rm -rf "$stage"
+  prune_names "$dest/opt/ds/site" tests test __pycache__
+}
+
 build() {
   local engine=$1 src=${SOURCE[$1]} dest="images/$1/rootfs"
 
@@ -89,15 +108,10 @@ build() {
     echo "== $engine: reusing existing export"
   fi
 
-  if [ "$engine" = postgres ]; then
-    if ! sudo test -x "$dest/usr/local/bin/postgres"; then
-      echo "postgres export is incomplete (no server binary)."
-      echo "Run: sudo rm -rf images/postgres/rootfs && ./scripts/build-images.sh"
-      exit 1
-    fi
-    mkdir -p build
-    gcc -static -O2 -Wall engines/postgres/kestrel-drop.c -o build/kestrel-drop
-    echo "   built static helper: build/kestrel-drop"
+  if [ "$engine" = postgres ] && ! sudo test -x "$dest/usr/local/bin/postgres"; then
+    echo "postgres export is incomplete (no server binary)."
+    echo "Run: sudo rm -rf images/postgres/rootfs && ./scripts/build-images.sh"
+    exit 1
   fi
 
   local before
@@ -121,15 +135,27 @@ build() {
       sudo install -m 755 engines/postgres/kestrel-sandbox "$dest/usr/local/bin/kestrel-sandbox"
       sudo install -m 755 build/kestrel-drop "$dest/usr/local/bin/kestrel-drop"
       ;;
+    datascience)
+      trim_python "$dest"
+      add_datascience_packages "$dest"
+      sudo install -m 755 build/kestrel-drop "$dest/usr/local/bin/kestrel-drop"
+      sudo mkdir -p "$dest/usr/local/lib/kestrel-ds" "$dest/work"
+      sudo install -m 644 engines/datascience/server.py "$dest/usr/local/lib/kestrel-ds/server.py"
+      sudo install -m 755 engines/datascience/kestrel-ds "$dest/usr/local/bin/kestrel-ds"
+      ;;
   esac
 
   echo "   size: $before -> $(size "$dest")"
 }
+
+mkdir -p build
+gcc -static -O2 -Wall engines/postgres/kestrel-drop.c -o build/kestrel-drop
+echo "   built static helper: build/kestrel-drop"
 
 for engine in $ENGINE_IMAGES; do build "$engine"; done
 
 echo
 echo "Final sizes on disk (extracted, not download):"
 for engine in $ENGINE_IMAGES; do
-  printf '  %-9s %s\n' "$engine" "$(size "images/$engine/rootfs")"
+  printf '  %-12s %s\n' "$engine" "$(size "images/$engine/rootfs")"
 done

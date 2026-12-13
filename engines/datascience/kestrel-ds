@@ -1,0 +1,8 @@
+#!/bin/sh
+# Starts the data workbench as the workspace owner (kestrel-drop has already dropped privileges).
+export HOME=/work PATH=/usr/local/bin:/usr/bin:/bin PYTHONPATH=/opt/ds/site
+export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+mkdir -p /tmp/mpl
+cd /work || exit 1
+echo "[ds] workbench starting as uid $(id -u), workspace /work"
+exec /usr/local/bin/python3 /usr/local/lib/kestrel-ds/server.py

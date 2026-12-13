@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { T, Btn, StatusDot, Modal, Logo, field, mono, fmtBytes, fmtCores, uptime } from "./ui";
 import Detail from "./Detail";
 
-const SIZES = { mysql: "273 MB", python: "40 MB", node: "137 MB", postgres: "not measured yet" };
+const SIZES = { mysql: "273 MB", python: "40 MB", node: "137 MB", postgres: "290 MB", flask: "not measured yet" };
 const TTLS = [5, 30, 60, 240];
 const GRID = "minmax(130px,0.9fr) minmax(180px,1.5fr) minmax(170px,1.2fr) 110px 120px 170px 110px";
 const lbl = { display: "grid", gap: 6, fontSize: 12, color: T.muted };
@@ -251,6 +251,7 @@ export default function App() {
           initial={runSpec}
           onClose={() => setRunSpec(null)}
           onCreate={createSandbox}
+          databases={sandboxes.filter((x) => x.kind === "database" && x.status === "ready")}
         />
       )}
 
@@ -310,9 +311,11 @@ function RunDialog({ engines, templates: allTemplates, initial, onClose, onCreat
   const [template, setTemplate] = useState(initial.template ?? templates[0]?.name ?? "shop");
   const [name, setName] = useState(randomName);
   const [ttl, setTtl] = useState(60);
+  const [workspace, setWorkspace] = useState("");
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const eng = engines.find((e) => e.id === engine);
+  const isWorkbench = engine === "datascience";
 
   async function submit(ev) {
     ev?.preventDefault?.();
@@ -320,6 +323,7 @@ function RunDialog({ engines, templates: allTemplates, initial, onClose, onCreat
     setError(null);
     const body = { engine, name: name.trim().toLowerCase(), ttlMinutes: ttl };
     if (eng?.templates) body.template = template;
+    if (isWorkbench) body.workspace = workspace.trim();
     const res = await onCreate(body);
     setBusy(false);
     if (res.success) onClose();
@@ -352,6 +356,24 @@ function RunDialog({ engines, templates: allTemplates, initial, onClose, onCreat
           </label>
         )}
 
+        {isWorkbench && (
+          <>
+            <label style={lbl}>
+              Your folder (where code and results are saved)
+              <input
+                value={workspace}
+                onChange={(e) => setWorkspace(e.target.value)}
+                placeholder="/home/you/notebooks"
+                style={field}
+              />
+            </label>
+            <div style={{ fontSize: 12, color: T.muted, lineHeight: 1.5 }}>
+              numpy, pandas and matplotlib are preinstalled. Files saved in this folder stay there
+              after the sandbox is deleted. Use a /mnt/c/... path to work in a Windows folder.
+            </div>
+          </>
+        )}
+
         <label style={lbl}>
           Expires after
           <select value={ttl} onChange={(e) => setTtl(Number(e.target.value))} style={field}>
@@ -365,7 +387,7 @@ function RunDialog({ engines, templates: allTemplates, initial, onClose, onCreat
 
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
           <Btn onClick={onClose}>Cancel</Btn>
-          <Btn kind="primary" disabled={busy || !name} onClick={submit}>
+          <Btn kind="primary" disabled={busy || !name || (isWorkbench && !workspace.trim())} onClick={submit}>
             {busy ? "Starting…" : "Run"}
           </Btn>
         </div>

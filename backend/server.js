@@ -15,6 +15,10 @@ const LOGS = path.join(ROOT, "logs");
 const CGROUP_BASE = "/sys/fs/cgroup";
 const SUBNET = "10.200.0";
 const BRIDGE = "kbr0";
+const GATEWAY = "10.200.0.1";
+const APP_MAX_FILES = 5000;
+const APP_MAX_BYTES = 100 * 1024 * 1024;
+const SKIP_NAMES = new Set([".git", "node_modules", "__pycache__", ".venv", "venv"]);
 
 const DEFAULT_TTL_MIN = 60;
 const EXTEND_MIN = 30;
@@ -127,10 +131,12 @@ function allocatePort(base) {
   return port;
 }
 
-/* ---------- local proxies (WSL forwards these ports to Windows) ---------- */
-
+/* ---------- local proxies ----------
+   Each sandbox answers on 127.0.0.1:<hostPort>, which WSL forwards to Windows.
+   It also answers on the bridge gateway, so a linked app can reach a database
+   at 10.200.0.1:<hostPort>. The database still checks its own logins. */
 function startProxy(s) {
-  const server = net.createServer((client) => {
+  const handler = (client) => {
     const upstream = net.connect(s.containerPort, s.ip);
     const close = () => { client.destroy(); upstream.destroy(); };
     client.on("error", close);
@@ -139,20 +145,102 @@ function startProxy(s) {
     upstream.on("close", close);
     client.pipe(upstream);
     upstream.pipe(client);
-  });
-  server.on("error", (e) => {
-    s.error = `Port ${s.hostPort} is not available: ${e.message}`;
-  });
-  server.listen(s.hostPort, "127.0.0.1");
-  proxies.set(s.id, server);
+  };
+  const servers = [];
+  for (const host of ["127.0.0.1", GATEWAY]) {
+    const server = net.createServer(handler);
+    server.on("error", (e) => {
+      if (host === "127.0.0.1") s.error = `Port ${s.hostPort} is not available: ${e.message}`;
+      else console.error(`[KESTREL] gateway ${GATEWAY}:${s.hostPort} unavailable: ${e.message}`);
+    });
+    server.listen(s.hostPort, host);
+    servers.push(server);
+  }
+  proxies.set(s.id, servers);
 }
 
 function stopProxy(s) {
-  const server = proxies.get(s.id);
-  if (server) {
-    server.close();
-    proxies.delete(s.id);
+  for (const server of proxies.get(s.id) ?? []) server.close();
+  proxies.delete(s.id);
+}
+
+/* ---------- Python apps ---------- */
+
+function hostResolvers() {
+  const servers = (readFile("/etc/resolv.conf") ?? "")
+    .split("\n")
+    .map((l) => l.trim().split(/\s+/))
+    .filter(([k, v]) => k === "nameserver" && v && !v.startsWith("127."))
+    .map(([, v]) => v);
+  return servers.length ? servers : ["1.1.1.1", "8.8.8.8"];
+}
+
+function measureApp(dir) {
+  let bytes = 0;
+  let files = 0;
+  const walk = (d) => {
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      if (SKIP_NAMES.has(entry.name) || entry.isSymbolicLink()) continue;
+      const p = path.join(d, entry.name);
+      if (entry.isDirectory()) walk(p);
+      else if (entry.isFile()) {
+        files++;
+        bytes += fs.statSync(p).size;
+      }
+    }
+  };
+  walk(dir);
+  return { bytes, files };
+}
+
+function prepareApp(body) {
+  const src = String(body.source ?? "").trim();
+  if (!path.isAbsolute(src)) {
+    return { error: "App folder must be an absolute path, such as /home/you/projects/myapp" };
   }
+  let stat;
+  try { stat = fs.statSync(src); } catch { return { error: `No folder at ${src}` }; }
+  if (!stat.isDirectory()) return { error: `${src} is not a folder` };
+  if (!fs.existsSync(path.join(src, "app.py"))) {
+    return { error: "The folder needs an app.py that defines `app`" };
+  }
+  const { bytes, files } = measureApp(src);
+  if (files > APP_MAX_FILES) return { error: `App has ${files} files; the limit is ${APP_MAX_FILES}` };
+  if (bytes > APP_MAX_BYTES) return { error: `App is ${Math.round(bytes / 1048576)} MB; the limit is 100 MB` };
+  return { source: src };
+}
+
+// The linked database is reached through the gateway address
+function resolveLink(name) {
+  if (!name) return null;
+  const target = [...sandboxes.values()].find((x) => x.name === String(name) && isActive(x));
+  if (!target) return { error: `No running database named "${name}"` };
+  if (ENGINES[target.engine].kind !== "database") return { error: `"${name}" is not a database` };
+  if (target.status !== "ready") return { error: `"${name}" is still starting` };
+  const { url } = ENGINES[target.engine].connect(target);
+  return {
+    name: target.name,
+    url: url.replace(`127.0.0.1:${target.hostPort}`, `${GATEWAY}:${target.hostPort}`)
+  };
+}
+
+function installApp(overlayDir, source, link) {
+  const upper = path.join(overlayDir, "upper");
+  fs.cpSync(source, path.join(upper, "app"), {
+    recursive: true,
+    filter: (src) => !SKIP_NAMES.has(path.basename(src)) && !fs.lstatSync(src).isSymbolicLink()
+  });
+  fs.mkdirSync(path.join(upper, "etc"), { recursive: true });
+  fs.writeFileSync(
+    path.join(upper, "etc", "resolv.conf"),
+    hostResolvers().map((ns) => `nameserver ${ns}`).join("\n") + "\n"
+  );
+  fs.mkdirSync(path.join(upper, "kestrel"), { recursive: true });
+  fs.writeFileSync(
+    path.join(upper, "kestrel", "env"),
+    link ? `DATABASE_URL=${link.url}\n` : "",
+    { mode: 0o600 }
+  );
 }
 
 /* ---------- lifecycle ---------- */
@@ -182,12 +270,41 @@ function createSandbox(body) {
   let ip;
   try { ip = allocateIp(); } catch (e) { return { error: e.message }; }
 
+  let appSource = null;
+  let link = null;
+  if (engineName === "flask") {
+    const prepared = prepareApp(body);
+    if (prepared.error) return { error: prepared.error };
+    appSource = prepared.source;
+    link = resolveLink(body.link);
+    if (link?.error) return { error: link.error };
+  }
+
+  let workspace = null;
+  if (engine.workspace) {
+    workspace = String(body.workspace ?? "").trim();
+    if (!path.isAbsolute(workspace)) {
+      return { error: "Workspace folder must be an absolute path, such as /home/you/notebooks" };
+    }
+    if (!fs.existsSync(workspace) || !fs.statSync(workspace).isDirectory()) {
+      return { error: `No folder at ${workspace}` };
+    }
+  }
+
   const isDb = engine.kind === "database";
   const sid = randomUUID();
   const now = Date.now();
   const overlayDir = path.join(CONTAINERS, sid);
   fs.mkdirSync(path.join(overlayDir, "upper"), { recursive: true });
   if (seed) fs.copyFileSync(seed, path.join(overlayDir, "upper", "seed.sql"));
+  if (appSource) {
+    try {
+      installApp(overlayDir, appSource, link);
+    } catch (e) {
+      fs.rmSync(overlayDir, { recursive: true, force: true });
+      return { error: `Could not copy the app: ${e.message}` };
+    }
+  }
 
   const sandbox = {
     id: sid,
@@ -216,6 +333,7 @@ function createSandbox(body) {
     createdMs: now,
     startedMs: now,
     expiresMs: now + ttl * 60000,
+    link: link ? link.name : null,
     stats: null,
     history: [],
     lastSnapshot: null,
@@ -239,6 +357,9 @@ function createSandbox(body) {
     "--cpu", String(engine.cpuPercent),
     "--pids", String(engine.pids)
   ];
+  if (workspace) {
+    args.push("--bind", workspace, "--uid", String(process.getuid()), "--gid", String(process.getgid()));
+  }
   if (isDb) {
     args.push("--database", sandbox.database, "--user", id,
       "--password", sandbox.password, "--root-password", sandbox.rootPassword);
@@ -446,6 +567,7 @@ function publicView(s) {
     label: engine.label,
     kind: engine.kind,
     template: s.template,
+    link: s.link ?? null,
     status: s.status,
     stopReason: s.stopReason,
     error: s.error,

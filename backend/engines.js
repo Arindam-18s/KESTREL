@@ -1,6 +1,6 @@
 // Every sandbox type the runtime can start. To add an engine: an entry here,
-// an image in scripts/build-images.sh, and optional templates. The server and
-// dashboard read everything else from this file.
+// an image in scripts/build-images.sh, and optional templates. After editing
+// this file, run ./scripts/install-priv.sh so the root helper gets the new table.
 
 const TAG = /^(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|SET|COMMIT|BEGIN|TRUNCATE|GRANT|REVOKE|COPY)\b/;
 
@@ -90,7 +90,7 @@ export const ENGINES = {
     rootfs: "images/postgres/rootfs",
     templatesDir: "templates/postgres",
     templates: true,
-    basePort: 5432,
+    basePort: 15432,
     containerPort: 5432,
     memoryMb: 512,
     memoryMinMb: 192,
@@ -103,6 +103,22 @@ export const ENGINES = {
       "/bin/sh", "/usr/local/bin/kestrel-sandbox",
       s.database, s.user, s.password, s.rootPassword
     ]
+  },
+
+  datascience: {
+    label: "Python data workbench (numpy, pandas, matplotlib)",
+    kind: "service",
+    workspace: true,
+    rootfs: "images/datascience/rootfs",
+    templates: false,
+    basePort: 8200,
+    containerPort: 8000,
+    memoryMb: 1024,
+    memoryMinMb: 128,
+    cpuPercent: 100,
+    pids: 128,
+    ready: "tcp",
+    command: () => ["/usr/local/bin/kestrel-drop", "{uid}", "{gid}", "/bin/sh", "/usr/local/bin/kestrel-ds"]
   },
 
   python: {
