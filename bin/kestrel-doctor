@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""kestrel-doctor: checks that this machine can run KESTREL and says how to fix each problem.
+
+  python3 bin/kestrel-doctor
+
+Read-only. Exit status is 1 if anything is a FAIL. A WARN means one feature will not work yet.
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+API = "http://127.0.0.1:3001/api"
+CONTROLLERS = ("cpu", "memory", "pids")
+
+REQUIRED = {
+    "gcc": "sudo apt-get install -y build-essential",
+    "ip": "sudo apt-get install -y iproute2",
+    "tc": "sudo apt-get install -y iproute2",
+    "iptables": "sudo apt-get install -y iptables",
+    "nsenter": "sudo apt-get install -y util-linux",
+    "curl": "sudo apt-get install -y curl",
+    "python3": "sudo apt-get install -y python3",
+    "node": "install Node.js 18 or newer: sudo apt-get install -y nodejs (or nodejs.org)",
+    "crane": "download the Linux x86_64 tarball from github.com/google/go-containerregistry/releases "
+             "and put crane in /usr/local/bin",
+}
+
+CLIENTS = {
+    "mysql": "sudo apt-get install -y mysql-client",
+    "mysqldump": "sudo apt-get install -y mysql-client",
+    "psql": "sudo apt-get install -y postgresql-client",
+    "pg_dump": "sudo apt-get install -y postgresql-client",
+}
+
+IMAGES = {
+    "mysql": ["usr/sbin/mysqld"],
+    "postgres": ["usr/local/bin/postgres", "usr/local/bin/kestrel-drop"],
+    "python": ["usr/local/bin/python3"],
+    "node": ["usr/local/bin/node"],
+}
+
+SANDBOX_PORTS = {3306: "mysql", 5432: "postgres", 8000: "python", 3000: "node"}
+
+results = []
+
+
+def add(level, name, detail="", fix=""):
+    results.append((level, name, detail, fix))
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+
+
+def run(args):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=10)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
+def check_platform():
+    version = (read("/proc/version") or "").lower()
+    if "microsoft" in version or "wsl" in version:
+        add("PASS", "WSL2 kernel", "detected")
+    else:
+        add("WARN", "WSL2 kernel", "not detected", "KESTREL is only tested on WSL2 with Ubuntu")
+    if os.geteuid() == 0:
+        add("WARN", "user", "running as root", "run the doctor as your normal user")
+
+
+def check_cgroups():
+    _, fs = run(["stat", "-fc", "%T", "/sys/fs/cgroup"])
+    if fs != "cgroup2fs":
+        add("FAIL", "cgroup v2", f"found {fs or 'nothing'}",
+            "in PowerShell run: wsl --update, then wsl --shutdown, then reopen Ubuntu")
+        return
+    add("PASS", "cgroup v2", fs)
+
+    available = (read("/sys/fs/cgroup/cgroup.controllers") or "").split()
+    missing = [c for c in CONTROLLERS if c not in available]
+    if missing:
+        add("FAIL", "cgroup controllers", f"not available: {', '.join(missing)}",
+            "this kernel lacks cgroup controllers; run wsl --update in PowerShell")
+        return
+
+    enabled = (read("/sys/fs/cgroup/cgroup.subtree_control") or "").split()
+    off = [c for c in CONTROLLERS if c not in enabled]
+    if off:
+        add("FAIL", "cgroup limits enabled", f"not delegated: {', '.join(off)}",
+            'echo "+cpu +memory +pids" | sudo tee /sys/fs/cgroup/cgroup.subtree_control')
+    else:
+        add("PASS", "cgroup limits enabled", "cpu, memory, pids")
+
+
+def check_tools():
+    for name, fix in REQUIRED.items():
+        path = shutil.which(name)
+        if path:
+            add("PASS", f"tool: {name}", path)
+        else:
+            add("FAIL", f"tool: {name}", "not found", fix)
+
+    if shutil.which("node"):
+        _, v = run(["node", "--version"])
+        major = int(v.lstrip("v").split(".")[0]) if v.startswith("v") else 0
+        if major >= 18:
+            add("PASS", "node version", v)
+        else:
+            add("FAIL", "node version", v or "unknown", "install Node.js 18 or newer")
+
+    for name, fix in CLIENTS.items():
+        path = shutil.which(name)
+        if path:
+            add("PASS", f"client: {name}", path)
+        else:
+            add("WARN", f"client: {name}", "not found", fix)
+
+
+def check_build():
+    binary = ROOT / "build" / "kestrel"
+    if binary.exists() and os.access(binary, os.X_OK):
+        add("PASS", "runtime binary", "build/kestrel")
+    else:
+        add("FAIL", "runtime binary", "build/kestrel is missing",
+            "mkdir -p build && gcc -Wall -Wextra -std=gnu11 src/main.c -o build/kestrel")
+
+
+def check_images():
+    for engine, files in IMAGES.items():
+        root = ROOT / "images" / engine / "rootfs"
+        missing = [f for f in files if not (root / f).exists()]
+        if missing:
+            add("WARN", f"image: {engine}", f"missing {', '.join(missing)}",
+                "./scripts/build-images.sh")
+        else:
+            add("PASS", f"image: {engine}", "present")
+
+
+def check_network():
+    if Path("/sys/class/net/kbr0").exists():
+        add("PASS", "bridge kbr0", "up")
+    else:
+        add("WARN", "bridge kbr0", "not created yet",
+            "it is created when the backend starts (see the next check)")
+
+
+def check_backend():
+    try:
+        with urllib.request.urlopen(f"{API}/health", timeout=3) as r:
+            health = json.load(r)
+    except Exception:
+        add("WARN", "backend", "not running",
+            "cd backend && sudo $(which node) server.js")
+        return False
+    add("PASS", "backend", "running on 127.0.0.1:3001")
+    if not health.get("runtime"):
+        add("FAIL", "backend runtime", "backend cannot see build/kestrel",
+            "build the runtime first, then restart the backend")
+    return True
+
+
+def port_free(port):
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def check_ports():
+    for port, engine in SANDBOX_PORTS.items():
+        if port_free(port):
+            add("PASS", f"port {port} ({engine})", "free")
+        else:
+            add("WARN", f"port {port} ({engine})", "in use by another program",
+                f"find it with: sudo ss -ltnp | grep ':{port} '")
+
+
+def check_resources():
+    free_gb = shutil.disk_usage(ROOT).free / 1024 ** 3
+    if free_gb < 5:
+        add("WARN", "disk space", f"{free_gb:.1f} GB free", "images and sandboxes need about 5 GB")
+    else:
+        add("PASS", "disk space", f"{free_gb:.1f} GB free")
+
+    total_gb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024 ** 3
+    if total_gb < 4:
+        add("WARN", "memory", f"{total_gb:.1f} GB total",
+            "fewer sandboxes will fit; each defaults to 128 to 512 MB")
+    else:
+        add("PASS", "memory", f"{total_gb:.1f} GB total")
+
+
+def main():
+    check_platform()
+    check_cgroups()
+    check_tools()
+    check_build()
+    check_images()
+    check_network()
+    backend_up = check_backend()
+    if not backend_up:
+        check_ports()
+    check_resources()
+
+    width = max(len(name) for _, name, _, _ in results)
+    print("KESTREL doctor\n")
+    for level, name, detail, fix in results:
+        print(f"  {level:<4}  {name:<{width}}  {detail}")
+        if fix and level != "PASS":
+            print(f"        fix: {fix}")
+
+    counts = {lvl: sum(1 for r in results if r[0] == lvl) for lvl in ("PASS", "WARN", "FAIL")}
+    print(f"\n{counts['PASS']} passed, {counts['WARN']} warnings, {counts['FAIL']} failures")
+    sys.exit(1 if counts["FAIL"] else 0)
+
+
+if __name__ == "__main__":
+    main()
