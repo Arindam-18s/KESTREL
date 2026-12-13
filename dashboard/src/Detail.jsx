@@ -60,7 +60,7 @@ export default function Detail({ sb, act, onClose }) {
             background: "none", border: "none", cursor: "pointer", padding: "12px 10px",
             color: tab === t ? T.text : T.muted, fontWeight: 600, fontSize: 13,
             borderBottom: `2px solid ${tab === t ? T.blue : "transparent"}`
-          }}>{t}</button>
+          }}>{t === "Query" ? "SQL console" : t}</button>
         ))}
       </div>
 
@@ -197,13 +197,24 @@ function Logs({ sb }) {
   );
 }
 
+const DEFAULT_SQL = {
+  mysql: "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE();",
+  postgres: "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public';"
+};
+
 function Query({ sb }) {
-  const [sql, setSql] = useState("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE();");
+  const [sql, setSql] = useState(DEFAULT_SQL[sb.engine] ?? DEFAULT_SQL.mysql);
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(false);
   const ready = sb.status === "ready";
 
+  useEffect(() => {
+    setSql(DEFAULT_SQL[sb.engine] ?? DEFAULT_SQL.mysql);
+    setResult(null);
+  }, [sb.id, sb.engine]);
+
   async function run() {
+    if (!ready || busy || !sql.trim()) return;
     setBusy(true);
     try {
       const r = await fetch(`/api/sandboxes/${sb.id}/query`, {
@@ -213,53 +224,104 @@ function Query({ sb }) {
       });
       setResult(await r.json());
     } catch {
-      setResult({ success: false, error: "Request failed" });
+      setResult({ success: false, error: "Request failed. Is the backend running?" });
     } finally {
       setBusy(false);
     }
   }
 
+  function onKeyDown(e) {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      run();
+    }
+  }
+
   return (
-    <>
+    <div style={{
+      border: `1px solid ${T.brand}`, borderRadius: 12, padding: 16,
+      background: T.raised, boxShadow: `0 0 0 3px ${T.brand}22`
+    }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, marginBottom: 12 }}>
+        <div>
+          <div style={{ fontWeight: 700, fontSize: 15 }}>SQL console</div>
+          <div style={{ fontSize: 12, color: T.muted, marginTop: 3, lineHeight: 1.5 }}>
+            Runs as this environment's own login on <span style={mono}>{sb.database}</span>.
+            Only its own tables are visible. Ctrl+Enter to run.
+          </div>
+        </div>
+        <Btn kind="brand" disabled={!ready || busy} onClick={run}>
+          {busy ? "Running…" : "Run ▶"}
+        </Btn>
+      </div>
+
       <textarea
         value={sql}
         onChange={(e) => setSql(e.target.value)}
+        onKeyDown={onKeyDown}
         disabled={!ready}
-        rows={4}
-        style={{ ...field, ...mono, resize: "vertical" }}
+        rows={6}
+        spellCheck={false}
+        style={{
+          ...field, ...mono, fontSize: 13, lineHeight: 1.5, minHeight: 120,
+          background: T.surface, resize: "vertical"
+        }}
       />
-      <div style={{ marginTop: 10 }}>
-        <Btn kind="primary" disabled={!ready || busy} onClick={run}>{busy ? "Running…" : "Run"}</Btn>
-      </div>
-      {result && !result.success && (
-        <pre style={{ ...mono, color: T.red, whiteSpace: "pre-wrap", marginTop: 12 }}>{result.error}</pre>
-      )}
-      {result?.success && result.columns.length === 0 && (
-        <div style={{ marginTop: 12, color: T.green, fontSize: 13 }}>Query OK</div>
-      )}
-      {result?.success && result.columns.length > 0 && (
-        <div style={{ overflowX: "auto", marginTop: 12 }}>
-          <table style={{ borderCollapse: "collapse", width: "100%", fontSize: 13 }}>
-            <thead>
-              <tr>
-                {result.columns.map((c, i) => (
-                  <th key={i} style={{ textAlign: "left", padding: "6px 8px", borderBottom: `1px solid ${T.line}`, color: T.muted, fontWeight: 600 }}>{c}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {result.rows.map((row, r) => (
-                <tr key={r}>
-                  {row.map((cell, c) => (
-                    <td key={c} style={{ padding: "6px 8px", borderBottom: `1px solid ${T.line}` }}>{cell}</td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
+
+      {!ready && (
+        <div style={{ fontSize: 12, color: T.amber, marginTop: 8 }}>
+          The console opens once this environment shows Running.
         </div>
       )}
-    </>
+
+      <div style={{ marginTop: 14 }}>
+        {!result && ready && (
+          <div style={{ fontSize: 13, color: T.muted }}>Results appear here.</div>
+        )}
+
+        {result && !result.success && (
+          <div style={{
+            border: `1px solid ${T.red}`, borderRadius: 8, padding: 12,
+            color: T.red, ...mono, whiteSpace: "pre-wrap", background: T.surface
+          }}>{result.error}</div>
+        )}
+
+        {result?.success && result.columns.length === 0 && (
+          <div style={{ fontSize: 13, color: T.green }}>Query OK, no rows returned.</div>
+        )}
+
+        {result?.success && result.columns.length > 0 && (
+          <>
+            <div style={{ fontSize: 12, color: T.muted, marginBottom: 8 }}>
+              {result.rows.length} row{result.rows.length === 1 ? "" : "s"}
+            </div>
+            <div style={{ overflowX: "auto", border: `1px solid ${T.line}`, borderRadius: 8, background: T.surface }}>
+              <table style={{ borderCollapse: "collapse", width: "100%", fontSize: 13 }}>
+                <thead>
+                  <tr>
+                    {result.columns.map((c, i) => (
+                      <th key={i} style={{
+                        textAlign: "left", padding: "8px 10px", color: T.muted, fontWeight: 600,
+                        borderBottom: `1px solid ${T.line}`, background: T.raised
+                      }}>{c}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {result.rows.map((row, r) => (
+                    <tr key={r}>
+                      {row.map((cell, c) => (
+                        <td key={c} style={{ padding: "7px 10px", borderBottom: `1px solid ${T.line}` }}>{cell}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
   );
 }
 
