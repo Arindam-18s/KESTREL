@@ -158,21 +158,33 @@ function allocatePort(base) {
   return port;
 }
 
-function listTemplates() {
+function listTemplates(engineName) {
+  const dir = path.join(ROOT, ENGINES[engineName].templatesDir);
+  if (!fs.existsSync(dir)) return [];
   return fs
-    .readdirSync(TEMPLATES)
+    .readdirSync(dir)
     .filter((f) => f.endsWith(".sql"))
     .sort()
     .map((f) => {
       const name = f.slice(0, -4);
-      const first = (readFile(path.join(TEMPLATES, f)) ?? "").split("\n")[0];
-      return { name, description: first.startsWith("-- ") ? first.slice(3) : name };
+      const first = (readFile(path.join(dir, f)) ?? "").split("\n")[0];
+      return {
+        engine: engineName,
+        name,
+        description: first.startsWith("-- ") ? first.slice(3) : name
+      };
     });
 }
 
-function templatePath(name) {
+function allTemplates() {
+  return Object.entries(ENGINES)
+    .filter(([, e]) => e.templates)
+    .flatMap(([name]) => listTemplates(name));
+}
+
+function templatePath(engineName, name) {
   if (!/^[a-z0-9-]{1,32}$/.test(String(name))) return null;
-  const p = path.join(TEMPLATES, `${name}.sql`);
+  const p = path.join(ROOT, ENGINES[engineName].templatesDir, `${name}.sql`);
   return fs.existsSync(p) ? p : null;
 }
 
@@ -195,7 +207,7 @@ function createSandbox(body) {
   let seed = null;
   if (engine.templates) {
     template = body.template ?? "shop";
-    seed = templatePath(template);
+    seed = templatePath(engineName, template);
     if (!seed) return { error: `Unknown template "${template}"` };
   }
 
@@ -511,19 +523,21 @@ function publicView(s) {
     history: s.history.map((h) => ({ cpu: h.cpu, memory: h.anon }))
   };
   if (isDb) {
+    const connect = engine.connect(s);
     Object.assign(view, {
       database: s.database,
       user: s.user,
       password: s.password,
-      jdbcBase: `jdbc:mysql://127.0.0.1:${s.hostPort}/${s.database}?useSSL=false&allowPublicKeyRetrieval=true`,
-      jdbcUrl: `jdbc:mysql://127.0.0.1:${s.hostPort}/${s.database}?user=${s.user}&password=${s.password}&useSSL=false&allowPublicKeyRetrieval=true`
+      connect,
+      jdbcUrl: connect.jdbc,
+      jdbcBase: connect.jdbcBase
     });
   }
   return view;
 }
 
 function listTemplatesForApi() {
-  return listTemplates();
+  return allTemplates();
 }
 
 function withSandbox(req, res, needReady = false) {
@@ -615,16 +629,17 @@ app.post("/api/sandboxes/:id/query", (req, res) => {
   const sql = String(req.body?.sql ?? "").trim();
   if (!sql) return res.status(400).json({ success: false, error: "Empty query" });
 
+  const client = ENGINES[s.engine].client;
+  const spec = client.query(s, sql);
   execFile(
-    "mysql",
-    ["-h127.0.0.1", "-P", String(s.hostPort), "-u", s.user, "--batch", "--raw", s.database, "-e", sql],
-    { env: { ...process.env, MYSQL_PWD: s.password }, timeout: 15000, maxBuffer: 5 * 1024 * 1024 },
+    spec.cmd,
+    spec.args,
+    { env: { ...process.env, ...spec.env }, timeout: 15000, maxBuffer: 5 * 1024 * 1024 },
     (error, stdout, stderr) => {
       if (error) {
         return res.status(400).json({ success: false, error: (stderr || error.message).trim() });
       }
-      const lines = stdout.split("\n").filter((l) => l.length > 0).map((l) => l.split("\t"));
-      const [columns = [], ...rows] = lines;
+      const { columns, rows } = client.parse(stdout);
       res.json({ success: true, columns, rows });
     }
   );
@@ -634,10 +649,11 @@ app.get("/api/sandboxes/:id/export", (req, res) => {
   const s = withSandbox(req, res, true);
   if (!s || !requireDatabase(s, res)) return;
 
+  const spec = ENGINES[s.engine].client.dump(s);
   execFile(
-    "mysqldump",
-    ["-h127.0.0.1", "-P", String(s.hostPort), "-u", s.user, "--single-transaction", "--no-tablespaces", s.database],
-    { env: { ...process.env, MYSQL_PWD: s.password }, timeout: 120000, maxBuffer: 512 * 1024 * 1024 },
+    spec.cmd,
+    spec.args,
+    { env: { ...process.env, ...spec.env }, timeout: 120000, maxBuffer: 512 * 1024 * 1024 },
     (error, stdout, stderr) => {
       if (error) {
         return res.status(500).json({ success: false, error: (stderr || error.message).trim() });

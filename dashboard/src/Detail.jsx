@@ -160,7 +160,7 @@ function Connect({ sb }) {
       </>
     );
   }
-  const plain = `mysql://${sb.user}:${sb.password}@127.0.0.1:${sb.hostPort}/${sb.database}?allowPublicKeyRetrieval=true`;
+  const plain = sb.connect.url;
   const spring = [
     `spring.datasource.url=${sb.jdbcBase}`,
     `spring.datasource.username=${sb.user}`,

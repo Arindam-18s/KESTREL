@@ -7,23 +7,27 @@ cd "$(dirname "$0")/.."
 
 FRESH=0
 [ "${1:-}" = "--fresh" ] && FRESH=1
-[ -f engines/mysql/kestrel-sandbox ] || { echo "missing engines/mysql/kestrel-sandbox (see step 1)"; exit 1; }
+
+ENGINE_IMAGES="mysql python node postgres"
 
 declare -A SOURCE=(
   [mysql]=mysql:8.0
   [python]=python:3.12-alpine
   [node]=node:22-alpine
+  [postgres]=postgres:16-alpine
 )
+
+for need in engines/mysql/kestrel-sandbox engines/postgres/kestrel-sandbox engines/postgres/kestrel-drop.c; do
+  [ -f "$need" ] || { echo "missing $need"; exit 1; }
+done
 
 size() { sudo du -sh "$1" 2>/dev/null | cut -f1; }
 
-# Remove exact paths the server never needs at runtime. Missing paths are ignored.
 prune() {
   local root=$1; shift
   for rel in "$@"; do sudo rm -rf "$root/$rel"; done
 }
 
-# Remove anything matching the given name patterns under a directory
 prune_names() {
   local root=$1; shift
   local expr=(-name "$1"); shift
@@ -65,6 +69,14 @@ trim_node() {
   prune_names "$r/opt" 'yarn*'
 }
 
+trim_postgres() {
+  local r=$1
+  trim_common "$r"
+  prune "$r" usr/local/include usr/local/lib/pkgconfig usr/local/lib/postgresql/pgxs \
+    usr/local/bin/pgbench usr/local/bin/ecpg usr/local/share/postgresql/man
+  prune_names "$r/usr/local/lib" '*.a'
+}
+
 build() {
   local engine=$1 src=${SOURCE[$1]} dest="images/$1/rootfs"
 
@@ -75,6 +87,17 @@ build() {
     sudo crane export "$src" - | sudo tar -x -C "$dest"
   else
     echo "== $engine: reusing existing export"
+  fi
+
+  if [ "$engine" = postgres ]; then
+    if ! sudo test -x "$dest/usr/local/bin/postgres"; then
+      echo "postgres export is incomplete (no server binary)."
+      echo "Run: sudo rm -rf images/postgres/rootfs && ./scripts/build-images.sh"
+      exit 1
+    fi
+    mkdir -p build
+    gcc -static -O2 -Wall engines/postgres/kestrel-drop.c -o build/kestrel-drop
+    echo "   built static helper: build/kestrel-drop"
   fi
 
   local before
@@ -93,15 +116,20 @@ build() {
     node)
       trim_node "$dest"
       ;;
+    postgres)
+      trim_postgres "$dest"
+      sudo install -m 755 engines/postgres/kestrel-sandbox "$dest/usr/local/bin/kestrel-sandbox"
+      sudo install -m 755 build/kestrel-drop "$dest/usr/local/bin/kestrel-drop"
+      ;;
   esac
 
   echo "   size: $before -> $(size "$dest")"
 }
 
-for engine in mysql python node; do build "$engine"; done
+for engine in $ENGINE_IMAGES; do build "$engine"; done
 
 echo
 echo "Final sizes on disk (extracted, not download):"
-for engine in mysql python node; do
-  printf '  %-8s %s\n' "$engine" "$(size "images/$engine/rootfs")"
+for engine in $ENGINE_IMAGES; do
+  printf '  %-9s %s\n' "$engine" "$(size "images/$engine/rootfs")"
 done

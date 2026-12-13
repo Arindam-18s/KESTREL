@@ -1,11 +1,11 @@
 * { box-sizing: border-box; }
 html, body, #root { margin: 0; min-height: 100%; }
 body {
-  background: #f4f5fb;
-  color: #1e2340;
+  background: #0d0b14;
+  color: #ece9ff;
   font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 button, input, select, textarea { font-family: inherit; }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
-::-webkit-scrollbar-thumb { background: #d3d7ea; border-radius: 8px; }
+::-webkit-scrollbar-thumb { background: #2e2650; border-radius: 8px; }

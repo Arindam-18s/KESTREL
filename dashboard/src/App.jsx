@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { T, Btn, StatusDot, Modal, Logo, field, mono, fmtBytes, fmtCores, uptime } from "./ui";
 import Detail from "./Detail";
 
-const SIZES = { mysql: "273 MB", python: "40 MB", node: "137 MB" };
+const SIZES = { mysql: "273 MB", python: "40 MB", node: "137 MB", postgres: "not measured yet" };
 const TTLS = [5, 30, 60, 240];
 const GRID = "minmax(130px,0.9fr) minmax(180px,1.5fr) minmax(170px,1.2fr) 110px 120px 170px 110px";
 const lbl = { display: "grid", gap: 6, fontSize: 12, color: T.muted };
@@ -224,16 +224,16 @@ export default function App() {
             <div style={{ display: "grid", gap: 10, marginTop: 22 }}>
               {templates.length === 0 && <p style={{ color: T.muted }}>No templates found in the templates folder.</p>}
               {templates.map((t) => (
-                <div key={t.name} style={{
+                <div key={`${t.engine}-${t.name}`} style={{
                   display: "flex", justifyContent: "space-between", alignItems: "center", gap: 16,
                   background: T.surface, border: `1px solid ${T.line}`, borderRadius: 12, padding: 16
                 }}>
                   <div>
                     <div style={{ fontWeight: 700 }}>{t.name}</div>
-                    <div style={{ color: T.muted, fontSize: 13, marginTop: 4 }}>{t.description}</div>
+                    <div style={{ color: T.muted, fontSize: 13, marginTop: 4 }}>{t.engine} · {t.description}</div>
                   </div>
-                  <Btn kind="primary" onClick={() => setRunSpec({ engine: "mysql", template: t.name })}>
-                    Run MySQL with this
+                  <Btn kind="primary" onClick={() => setRunSpec({ engine: t.engine, template: t.name })}>
+                    Start with this
                   </Btn>
                 </div>
               ))}
@@ -278,7 +278,7 @@ function Banner({ capacity, running, total, onRun }) {
   ];
   return (
     <header style={{
-      background: "linear-gradient(120deg,#ffffff 0%,#ebe7ff 50%,#e2f1ff 100%)",
+      background: "linear-gradient(120deg,#1b1436 0%,#2a1a52 50%,#12102a 100%)",
       borderBottom: `1px solid ${T.line}`, padding: "18px 28px"
     }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 20, flexWrap: "wrap" }}>
@@ -294,7 +294,7 @@ function Banner({ capacity, running, total, onRun }) {
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))", gap: 10, marginTop: 14 }}>
         {tiles.map(([k, v]) => (
-          <div key={k} style={{ background: "#ffffffd9", border: `1px solid ${T.line}`, borderRadius: 10, padding: "9px 12px" }}>
+          <div key={k} style={{ background: "#16122acc", border: `1px solid ${T.line}`, borderRadius: 10, padding: "9px 12px" }}>
             <div style={{ fontSize: 10, color: T.muted, textTransform: "uppercase", letterSpacing: 1 }}>{k}</div>
             <div style={{ fontSize: 15, fontWeight: 700, marginTop: 3 }}>{v}</div>
           </div>
@@ -304,8 +304,9 @@ function Banner({ capacity, running, total, onRun }) {
   );
 }
 
-function RunDialog({ engines, templates, initial, onClose, onCreate }) {
+function RunDialog({ engines, templates: allTemplates, initial, onClose, onCreate }) {
   const [engine, setEngine] = useState(initial.engine);
+  const templates = allTemplates.filter((t) => t.engine === engine);
   const [template, setTemplate] = useState(initial.template ?? templates[0]?.name ?? "shop");
   const [name, setName] = useState(randomName);
   const [ttl, setTtl] = useState(60);

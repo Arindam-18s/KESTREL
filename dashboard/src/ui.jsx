@@ -1,16 +1,16 @@
 export const T = {
-  bg: "#f4f5fb",
-  side: "#ffffff",
-  surface: "#ffffff",
-  raised: "#f0f1fa",
-  line: "#e2e5f1",
-  text: "#1e2340",
-  muted: "#6b7394",
-  brand: "#7c5cff",
-  blue: "#5b6cff",
-  green: "#16a34a",
-  amber: "#d97706",
-  red: "#dc2626"
+  bg: "#0d0b14",
+  side: "#100d1a",
+  surface: "#16122a",
+  raised: "#1f1a38",
+  line: "#2e2650",
+  text: "#ece9ff",
+  muted: "#9a93c4",
+  brand: "#a78bfa",
+  blue: "#8b5cf6",
+  green: "#34d399",
+  amber: "#fbbf24",
+  red: "#f87171"
 };
 
 export const mono = {
@@ -70,9 +70,9 @@ export function StatusDot({ status }) {
 export function Btn({ kind = "ghost", small = false, disabled = false, onClick, href, download, children, title }) {
   const palette = {
     primary: { bg: T.blue, fg: "#ffffff", bd: T.blue },
-    brand: { bg: T.brand, fg: "#ffffff", bd: T.brand },
+    brand: { bg: T.brand, fg: "#150f2e", bd: T.brand },
     ghost: { bg: "transparent", fg: T.text, bd: T.line },
-    danger: { bg: "transparent", fg: T.red, bd: "#f3b4b4" }
+    danger: { bg: "transparent", fg: T.red, bd: "#5a2a4a" }
   }[kind];
 
   const style = {

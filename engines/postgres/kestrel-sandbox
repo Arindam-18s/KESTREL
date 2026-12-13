@@ -1,0 +1,74 @@
+#!/bin/sh
+# KESTREL PostgreSQL sandbox bootstrap. Runs as PID 1 inside the container.
+# Usage: kestrel-sandbox <database> <user> <user-password> <superuser-password>
+set -e
+PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+
+DB="$1"; USER_NAME="$2"; USER_PASS="$3"; SUPER_PASS="$4"
+PGDATA=/var/lib/postgresql/data
+SOCK_DIR=/var/run/postgresql
+PG_UID=70
+PG_GID=70
+DROP=/usr/local/bin/kestrel-drop
+
+# PostgreSQL refuses to run as root. Server commands run through kestrel-drop.
+[ -x "$DROP" ] || { echo "[sandbox] $DROP missing from the image"; exit 1; }
+RUN="$DROP $PG_UID $PG_GID"
+
+mkdir -p /dev
+[ -c /dev/null ]    || mknod -m 666 /dev/null c 1 3
+[ -c /dev/zero ]    || mknod -m 666 /dev/zero c 1 5
+[ -c /dev/random ]  || mknod -m 666 /dev/random c 1 8
+[ -c /dev/urandom ] || mknod -m 666 /dev/urandom c 1 9
+
+mkdir -p "$PGDATA" "$SOCK_DIR"
+chown -R $PG_UID:$PG_GID /var/lib/postgresql "$SOCK_DIR"
+chmod 700 "$PGDATA"
+
+# First start only: create this sandbox's private data directory
+if [ ! -f "$PGDATA/PG_VERSION" ]; then
+  echo "[sandbox] creating private data directory"
+  printf '%s\n' "$SUPER_PASS" > /tmp/pwfile
+  chown $PG_UID /tmp/pwfile
+  $RUN initdb -D "$PGDATA" -U postgres --pwfile=/tmp/pwfile \
+    --auth-local=trust --auth-host=scram-sha-256 -E UTF8 --locale=C > /tmp/initdb.log 2>&1 \
+    || { cat /tmp/initdb.log; exit 1; }
+  rm -f /tmp/pwfile
+fi
+
+# Traffic from the host arrives from the bridge gateway, so allow it with a password
+if ! grep -q 'kestrel' "$PGDATA/pg_hba.conf"; then
+  printf '# kestrel: host traffic arrives from the bridge gateway\nhost all all 0.0.0.0/0 scram-sha-256\n' >> "$PGDATA/pg_hba.conf"
+fi
+
+$RUN postgres -D "$PGDATA" \
+  -c listen_addresses='*' -c port=5432 \
+  -c unix_socket_directories="$SOCK_DIR" \
+  -c dynamic_shared_memory_type=mmap \
+  -c shared_buffers=32MB -c max_connections=20 &
+PG_PID=$!
+
+i=0
+until $RUN pg_isready -q -h "$SOCK_DIR"; do
+  i=$((i + 1))
+  if [ "$i" -gt 120 ]; then echo "[sandbox] postgres did not start"; exit 1; fi
+  sleep 1
+done
+
+$RUN psql -v ON_ERROR_STOP=1 -q -h "$SOCK_DIR" -U postgres -d postgres <<SQL
+CREATE ROLE "${USER_NAME}" LOGIN PASSWORD '${USER_PASS}';
+CREATE DATABASE "${DB}" OWNER "${USER_NAME}";
+SQL
+
+if [ -f /seed.sql ]; then
+  echo "[sandbox] loading template"
+  if $RUN psql -v ON_ERROR_STOP=1 -q -h "$SOCK_DIR" -U "$USER_NAME" -d "$DB" -f /seed.sql; then
+    echo "[sandbox] template loaded"
+  else
+    echo "[sandbox] TEMPLATE FAILED TO LOAD, see errors above"
+  fi
+fi
+
+touch /kestrel-ready
+echo "[sandbox] ready: database=${DB} user=${USER_NAME}"
+wait "$PG_PID"
