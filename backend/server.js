@@ -1,5 +1,5 @@
 import express from "express";
-import { spawn, spawnSync, execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomUUID, randomBytes } from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
@@ -9,15 +9,12 @@ import { ENGINES } from "./engines.js";
 
 const PORT = 3001;
 const ROOT = path.resolve("..");
-const RUNTIME = path.join(ROOT, "build/kestrel");
-const TEMPLATES = path.join(ROOT, "templates");
+const PRIV = "/usr/local/lib/kestrel/kestrel-priv";
 const CONTAINERS = path.join(ROOT, "containers");
 const LOGS = path.join(ROOT, "logs");
 const CGROUP_BASE = "/sys/fs/cgroup";
-
-const BRIDGE = "kbr0";
 const SUBNET = "10.200.0";
-const GATEWAY = `${SUBNET}.1`;
+const BRIDGE = "kbr0";
 
 const DEFAULT_TTL_MIN = 60;
 const EXTEND_MIN = 30;
@@ -43,7 +40,6 @@ fs.mkdirSync(LOGS, { recursive: true });
 const round = (n) => Math.round(n * 10) / 10;
 const mb = (n) => n * 1024 * 1024;
 const isActive = (s) => s.status === "starting" || s.status === "ready";
-const cgroupDir = (s) => path.join(CGROUP_BASE, `kestrel-${s.pid}`);
 
 function readFile(p) {
   try { return fs.readFileSync(p, "utf8").trim(); } catch { return null; }
@@ -56,39 +52,83 @@ function readNumber(p) {
   return Number.isFinite(n) ? n : null;
 }
 
-function run(cmd, args) {
-  return execFileSync(cmd, args, { stdio: "pipe" }).toString();
-}
-
-function safeRemove(p) {
-  try { fs.rmSync(p, { recursive: true, force: true }); } catch (e) {
-    console.error(`[KESTREL] could not remove ${p}: ${e.message}`);
+// Every root action goes through here. The helper validates its own arguments.
+function priv(args, timeout = 20000) {
+  try {
+    return execFileSync("sudo", ["-n", PRIV, ...args], { stdio: "pipe", timeout }).toString().trim();
+  } catch (e) {
+    throw new Error((e.stderr?.toString() || e.message).trim());
   }
 }
 
-/* ---------- host network ---------- */
-
-function ensureRule(table, chain, rule) {
-  if (spawnSync("iptables", ["-t", table, "-C", chain, ...rule]).status !== 0) {
-    run("iptables", ["-t", table, "-A", chain, ...rule]);
-  }
+// A process counts as alive unless it is gone or a zombie. Root-owned
+// processes cannot be probed with kill(pid, 0), so read /proc instead.
+function alive(pid) {
+  const stat = readFile(`/proc/${pid}/stat`);
+  if (!stat) return false;
+  const state = stat.slice(stat.lastIndexOf(")") + 2).charAt(0);
+  return state !== "Z" && state !== "X";
 }
 
-function ensureBridge() {
-  if (spawnSync("ip", ["link", "show", BRIDGE]).status !== 0) {
-    run("ip", ["link", "add", BRIDGE, "type", "bridge"]);
-    run("ip", ["addr", "add", `${GATEWAY}/24`, "dev", BRIDGE]);
-    run("ip", ["link", "set", BRIDGE, "up"]);
-  }
-  fs.writeFileSync("/proc/sys/net/ipv4/ip_forward", "1");
-  ensureRule("nat", "POSTROUTING", ["-s", `${SUBNET}.0/24`, "!", "-o", BRIDGE, "-j", "MASQUERADE"]);
-  ensureRule("filter", "FORWARD", ["-i", BRIDGE, "-j", "ACCEPT"]);
-  ensureRule("filter", "FORWARD", ["-o", BRIDGE, "-j", "ACCEPT"]);
+function containerPid(s) {
+  const first = (readFile(path.join(CGROUP_BASE, `kestrel-${s.pid}`, "cgroup.procs")) ?? "").split(/\s+/)[0];
+  const n = Number(first);
+  return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-/* Each sandbox answers on 127.0.0.1:<hostPort>. A small TCP proxy forwards to
-   the container. WSL forwards localhost ports to Windows, so Windows apps use
-   the same address. */
+function hostIface(s) {
+  const pid = containerPid(s);
+  return pid ? `hv${pid}` : null;
+}
+
+/* ---------- templates ---------- */
+
+function listTemplates(engineName) {
+  const dir = path.join(ROOT, ENGINES[engineName].templatesDir);
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort()
+    .map((f) => {
+      const name = f.slice(0, -4);
+      const first = (readFile(path.join(dir, f)) ?? "").split("\n")[0];
+      return { engine: engineName, name, description: first.startsWith("-- ") ? first.slice(3) : name };
+    });
+}
+
+function allTemplates() {
+  return Object.entries(ENGINES)
+    .filter(([, e]) => e.templates)
+    .flatMap(([name]) => listTemplates(name));
+}
+
+function templatePath(engineName, name) {
+  if (!/^[a-z0-9-]{1,32}$/.test(String(name))) return null;
+  const p = path.join(ROOT, ENGINES[engineName].templatesDir, `${name}.sql`);
+  return fs.existsSync(p) ? p : null;
+}
+
+/* ---------- allocation ---------- */
+
+function allocateIp() {
+  const used = new Set([...sandboxes.values()].filter(isActive).map((s) => s.ip));
+  for (let i = 2; i <= 254; i++) {
+    const ip = `${SUBNET}.${i}`;
+    if (!used.has(ip)) return ip;
+  }
+  throw new Error("No free sandbox IP addresses");
+}
+
+function allocatePort(base) {
+  const used = new Set([...sandboxes.values()].filter(isActive).map((s) => s.hostPort));
+  let port = base;
+  while (used.has(port)) port++;
+  return port;
+}
+
+/* ---------- local proxies (WSL forwards these ports to Windows) ---------- */
+
 function startProxy(s) {
   const server = net.createServer((client) => {
     const upstream = net.connect(s.containerPort, s.ip);
@@ -115,80 +155,7 @@ function stopProxy(s) {
   }
 }
 
-/* Remove what a previous backend run left behind */
-function cleanupLeftovers() {
-  let killed = 0;
-  for (const name of fs.readdirSync(CGROUP_BASE)) {
-    if (!name.startsWith("kestrel-")) continue;
-    const pids = (readFile(path.join(CGROUP_BASE, name, "cgroup.procs")) ?? "").split(/\s+/).filter(Boolean);
-    for (const pid of pids) {
-      try { process.kill(Number(pid), "SIGKILL"); killed++; } catch {}
-    }
-  }
-  for (const chain of ["PREROUTING", "OUTPUT"]) {
-    const listing = spawnSync("iptables", ["-t", "nat", "-S", chain]).stdout?.toString() ?? "";
-    for (const line of listing.split("\n")) {
-      if (!line.startsWith("-A") || !line.includes(`${SUBNET}.`)) continue;
-      spawnSync("iptables", ["-t", "nat", "-D", chain, ...line.split(" ").slice(2)]);
-    }
-  }
-  for (const name of fs.readdirSync("/sys/class/net")) {
-    if (/^hv\d+$/.test(name)) spawnSync("ip", ["link", "del", name]);
-  }
-  for (const dir of fs.readdirSync(CONTAINERS)) safeRemove(path.join(CONTAINERS, dir));
-  for (const file of fs.readdirSync(LOGS)) safeRemove(path.join(LOGS, file));
-  return killed;
-}
-
-/* ---------- allocation and templates ---------- */
-
-function allocateIp() {
-  const used = new Set([...sandboxes.values()].filter(isActive).map((s) => s.ip));
-  for (let i = 2; i <= 254; i++) {
-    const ip = `${SUBNET}.${i}`;
-    if (!used.has(ip)) return ip;
-  }
-  throw new Error("No free sandbox IP addresses");
-}
-
-function allocatePort(base) {
-  const used = new Set([...sandboxes.values()].filter(isActive).map((s) => s.hostPort));
-  let port = base;
-  while (used.has(port)) port++;
-  return port;
-}
-
-function listTemplates(engineName) {
-  const dir = path.join(ROOT, ENGINES[engineName].templatesDir);
-  if (!fs.existsSync(dir)) return [];
-  return fs
-    .readdirSync(dir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort()
-    .map((f) => {
-      const name = f.slice(0, -4);
-      const first = (readFile(path.join(dir, f)) ?? "").split("\n")[0];
-      return {
-        engine: engineName,
-        name,
-        description: first.startsWith("-- ") ? first.slice(3) : name
-      };
-    });
-}
-
-function allTemplates() {
-  return Object.entries(ENGINES)
-    .filter(([, e]) => e.templates)
-    .flatMap(([name]) => listTemplates(name));
-}
-
-function templatePath(engineName, name) {
-  if (!/^[a-z0-9-]{1,32}$/.test(String(name))) return null;
-  const p = path.join(ROOT, ENGINES[engineName].templatesDir, `${name}.sql`);
-  return fs.existsSync(p) ? p : null;
-}
-
-/* ---------- sandbox lifecycle ---------- */
+/* ---------- lifecycle ---------- */
 
 function createSandbox(body) {
   const engineName = body.engine ?? "mysql";
@@ -215,13 +182,13 @@ function createSandbox(body) {
   let ip;
   try { ip = allocateIp(); } catch (e) { return { error: e.message }; }
 
+  const isDb = engine.kind === "database";
   const sid = randomUUID();
   const now = Date.now();
   const overlayDir = path.join(CONTAINERS, sid);
   fs.mkdirSync(path.join(overlayDir, "upper"), { recursive: true });
   if (seed) fs.copyFileSync(seed, path.join(overlayDir, "upper", "seed.sql"));
 
-  const isDb = engine.kind === "database";
   const sandbox = {
     id: sid,
     name: id,
@@ -254,44 +221,37 @@ function createSandbox(body) {
     lastSnapshot: null,
     probing: false,
     cleanedUp: false,
-    resetRequested: false
+    resetRequested: false,
+    stopRequestedMs: 0,
+    killSent: false
   };
   sandboxes.set(sid, sandbox);
 
-  const logFd = fs.openSync(sandbox.logPath, "a");
   const args = [
-    "run",
-    "--memory", `${engine.memoryMb}M`,
-    "--cpu", String(engine.cpuPercent),
-    "--pids", String(engine.pids),
+    "start",
+    "--engine", engineName,
+    "--sandbox", sid,
+    "--name", id,
     "--ip", ip,
-    "--rootfs", path.join(ROOT, engine.rootfs),
     "--overlay", overlayDir,
-    ...engine.command(sandbox)
+    "--log", sandbox.logPath,
+    "--memory-mb", String(engine.memoryMb),
+    "--cpu", String(engine.cpuPercent),
+    "--pids", String(engine.pids)
   ];
-  const child = spawn(RUNTIME, args, { detached: true, stdio: ["ignore", logFd, logFd] });
-  fs.closeSync(logFd);
-  sandbox.pid = child.pid;
+  if (isDb) {
+    args.push("--database", sandbox.database, "--user", id,
+      "--password", sandbox.password, "--root-password", sandbox.rootPassword);
+  }
 
+  try {
+    sandbox.pid = Number(priv(args));
+  } catch (e) {
+    console.error(`[KESTREL] could not start "${id}": ${e.message}`);
+    teardown(sandbox);
+    return { error: `Could not start: ${e.message}` };
+  }
   startProxy(sandbox);
-
-  child.on("error", (err) => {
-    console.error(`[KESTREL] Could not start "${id}":`, err.message);
-    teardown(sandbox);
-  });
-
-  child.on("exit", (code, signal) => {
-    console.log(`[KESTREL] Sandbox "${id}" stopped`, { code, signal, reason: sandbox.stopReason });
-    const reset = sandbox.resetRequested;
-    teardown(sandbox);
-    if (reset) {
-      const next = createSandbox({
-        engine: engineName, name: id, template: sandbox.template, ttlMinutes: ttl
-      });
-      if (next.error) console.error(`[KESTREL] Reset of "${id}" failed: ${next.error}`);
-    }
-  });
-
   return sandbox;
 }
 
@@ -299,44 +259,45 @@ function teardown(s) {
   if (s.cleanedUp) return;
   s.cleanedUp = true;
   stopProxy(s);
-  safeRemove(s.overlayDir);
-  safeRemove(s.logPath);
+  for (const target of [s.overlayDir, s.logPath]) {
+    try {
+      priv(["remove", target]);
+    } catch (e) {
+      console.error(`[KESTREL] cleanup of ${target} failed: ${e.message}`);
+    }
+  }
   sandboxes.delete(s.id);
 }
 
+// Requests a stop. tick() finishes the job once the runtime has exited.
 function stopSandbox(s, reason) {
   if (s.status === "stopping") return;
   s.status = "stopping";
   s.stopReason = reason;
-  if (!s.pid) {
-    teardown(s);
-    return;
+  s.stopRequestedMs = Date.now();
+  if (s.pid && alive(s.pid)) {
+    try {
+      priv(["signal", String(s.pid), "TERM"]);
+    } catch (e) {
+      console.error(`[KESTREL] stop signal failed for "${s.name}": ${e.message}`);
+    }
   }
-  // Signal the runtime's process group. The runtime forwards the kill to the container.
-  try { process.kill(-s.pid, "SIGTERM"); } catch {}
-  const timer = setTimeout(() => {
-    try { process.kill(-s.pid, "SIGKILL"); } catch {}
-  }, STOP_TIMEOUT_MS);
-  timer.unref();
+}
+
+function finish(s) {
+  const reset = s.resetRequested;
+  const { engine, name, template, ttlMinutes } = s;
+  teardown(s);
+  if (reset) {
+    const next = createSandbox({ engine, name, template, ttlMinutes });
+    if (next.error) console.error(`[KESTREL] reset of "${name}" failed: ${next.error}`);
+  }
 }
 
 /* ---------- monitoring ---------- */
 
-// The container's init process is the first PID in its cgroup
-function containerPid(s) {
-  const first = (readFile(path.join(cgroupDir(s), "cgroup.procs")) ?? "").split(/\s+/)[0];
-  const n = Number(first);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-// The runtime names the host end of the veth pair hv<container PID>
-function hostIface(s) {
-  const pid = containerPid(s);
-  return pid ? `hv${pid}` : null;
-}
-
 function sampleStats(s) {
-  const dir = cgroupDir(s);
+  const dir = path.join(CGROUP_BASE, `kestrel-${s.pid}`);
   if (!fs.existsSync(dir)) return;
 
   const takenUs = Number(process.hrtime.bigint() / 1000n);
@@ -371,7 +332,6 @@ function sampleNetwork(s) {
   const tx = readNumber(path.join(base, "tx_bytes"));
   if (rx == null || tx == null) return;
 
-  // Host-side rx is data the container sent (download). Host-side tx is data sent to it.
   const now = Date.now();
   const prev = s.netPrev;
   let down = 0;
@@ -385,22 +345,20 @@ function sampleNetwork(s) {
   s.net = { downMbps: round(Math.max(0, down)), upMbps: round(Math.max(0, up)) };
 }
 
-// For services: ready when the port accepts a connection
 function probeTcp(s) {
   if (s.probing) return;
   s.probing = true;
   const sock = net.connect({ host: s.ip, port: s.containerPort, timeout: 1000 });
-  const finish = (ok) => {
+  const finishProbe = (ok) => {
     sock.destroy();
     s.probing = false;
     if (ok && s.status === "starting") s.status = "ready";
   };
-  sock.once("connect", () => finish(true));
-  sock.once("timeout", () => finish(false));
-  sock.once("error", () => finish(false));
+  sock.once("connect", () => finishProbe(true));
+  sock.once("timeout", () => finishProbe(false));
+  sock.once("error", () => finishProbe(false));
 }
 
-// For databases: the bootstrap writes this marker after the template loads
 function isReady(s) {
   return fs.existsSync(path.join(s.overlayDir, "upper", "kestrel-ready"));
 }
@@ -408,8 +366,24 @@ function isReady(s) {
 function tick() {
   const now = Date.now();
   for (const s of [...sandboxes.values()]) {
-    if (s.cleanedUp || s.status === "stopping") continue;
+    if (s.cleanedUp) continue;
 
+    if (s.status === "stopping") {
+      if (!alive(s.pid)) {
+        finish(s);
+      } else if (!s.killSent && now - s.stopRequestedMs > STOP_TIMEOUT_MS) {
+        s.killSent = true;
+        try { priv(["signal", String(s.pid), "KILL"]); } catch (e) {
+          console.error(`[KESTREL] kill failed for "${s.name}": ${e.message}`);
+        }
+      }
+      continue;
+    }
+
+    if (!alive(s.pid)) {
+      finish(s);
+      continue;
+    }
     if (now > s.expiresMs) {
       stopSandbox(s, "expired");
       continue;
@@ -433,49 +407,19 @@ function tick() {
   }
 }
 
-setInterval(tick, TICK_MS);
-
 /* ---------- limits, bandwidth, right-sizing ---------- */
 
 function applyLimits(s, { memoryBytes, cpuPercent }) {
-  const dir = cgroupDir(s);
-  if (!fs.existsSync(dir)) throw new Error("Sandbox cgroup not found");
-  if (memoryBytes != null) {
-    fs.writeFileSync(path.join(dir, "memory.max"), String(Math.floor(memoryBytes)));
-    s.memoryLimitBytes = Math.floor(memoryBytes);
-  }
-  if (cpuPercent != null) {
-    fs.writeFileSync(path.join(dir, "cpu.max"), `${Math.round(cpuPercent * 1000)} 100000`);
-    s.cpuPercent = cpuPercent;
-  }
+  const args = ["limits", String(s.pid)];
+  if (memoryBytes != null) args.push("--memory-bytes", String(Math.floor(memoryBytes)));
+  if (cpuPercent != null) args.push("--cpu", String(Math.round(cpuPercent)));
+  priv(args);
+  if (memoryBytes != null) s.memoryLimitBytes = Math.floor(memoryBytes);
+  if (cpuPercent != null) s.cpuPercent = Math.round(cpuPercent);
 }
 
-// Shape both directions with tbf. It queues packets and sends them at the set
-// rate instead of dropping them, so TCP slows down smoothly.
-//   download (container to host): egress of eth0 inside the container
-//   upload   (host to container): egress of the host end of the veth
 function applyBandwidth(s, mbit) {
-  const iface = hostIface(s);
-  const pid = containerPid(s);
-  if (!iface || !pid || !fs.existsSync(`/sys/class/net/${iface}`)) {
-    throw new Error("Sandbox network is not ready yet");
-  }
-
-  if (mbit == null) {
-    try { run("tc", ["qdisc", "del", "dev", iface, "root"]); } catch {}
-    try {
-      run("nsenter", ["-t", String(pid), "-n", "tc", "qdisc", "del", "dev", "eth0", "root"]);
-    } catch {}
-  } else {
-    const rate = `${mbit}mbit`;
-    const burst = `${Math.max(32, mbit * 8)}kbit`;
-    run("tc", ["qdisc", "replace", "dev", iface, "root", "tbf", "rate", rate, "burst", burst, "latency", "200ms"]);
-    run("nsenter", [
-      "-t", String(pid), "-n",
-      "tc", "qdisc", "replace", "dev", "eth0", "root", "tbf",
-      "rate", rate, "burst", burst, "latency", "200ms"
-    ]);
-  }
+  priv(["bandwidth", String(s.pid), mbit == null ? "none" : String(mbit)]);
   s.bandwidthMbit = mbit;
 }
 
@@ -485,10 +429,7 @@ function rightSizeTargets(s) {
   const peakAnon = Math.max(...s.history.map((h) => h.anon));
   const peakCpu = Math.max(...s.history.map((h) => h.cpu));
   return {
-    memoryBytes: Math.min(
-      mb(engine.memoryMb),
-      Math.max(mb(engine.memoryMinMb), Math.ceil(peakAnon * HEADROOM))
-    ),
+    memoryBytes: Math.min(mb(engine.memoryMb), Math.max(mb(engine.memoryMinMb), Math.ceil(peakAnon * HEADROOM))),
     cpuPercent: Math.max(10, Math.ceil(peakCpu * HEADROOM))
   };
 }
@@ -536,10 +477,6 @@ function publicView(s) {
   return view;
 }
 
-function listTemplatesForApi() {
-  return allTemplates();
-}
-
 function withSandbox(req, res, needReady = false) {
   const s = sandboxes.get(req.params.id);
   if (!s || s.cleanedUp) {
@@ -569,7 +506,7 @@ function requireDatabase(s, res) {
 app.get("/api/health", (req, res) => {
   res.json({
     status: "online",
-    runtime: fs.existsSync(RUNTIME),
+    helper: fs.existsSync(PRIV),
     bridge: fs.existsSync(`/sys/class/net/${BRIDGE}`)
   });
 });
@@ -584,7 +521,7 @@ app.get("/api/engines", (req, res) => {
 });
 
 app.get("/api/templates", (req, res) => {
-  res.json({ success: true, templates: listTemplatesForApi() });
+  res.json({ success: true, templates: allTemplates() });
 });
 
 app.get("/api/capacity", (req, res) => {
@@ -594,14 +531,8 @@ app.get("/api/capacity", (req, res) => {
     success: true,
     host: { cpus: os.cpus().length, memoryBytes: os.totalmem() },
     sandboxes: active.length,
-    reserved: {
-      cpuPercent: sum((s) => s.cpuPercent),
-      memoryBytes: sum((s) => s.memoryLimitBytes)
-    },
-    used: {
-      cpuPercent: sum((s) => s.stats?.cpuPercent),
-      memoryBytes: sum((s) => s.stats?.anonBytes)
-    }
+    reserved: { cpuPercent: sum((s) => s.cpuPercent), memoryBytes: sum((s) => s.memoryLimitBytes) },
+    used: { cpuPercent: sum((s) => s.stats?.cpuPercent), memoryBytes: sum((s) => s.stats?.anonBytes) }
   });
 });
 
@@ -631,9 +562,7 @@ app.post("/api/sandboxes/:id/query", (req, res) => {
 
   const client = ENGINES[s.engine].client;
   const spec = client.query(s, sql);
-  execFile(
-    spec.cmd,
-    spec.args,
+  execFile(spec.cmd, spec.args,
     { env: { ...process.env, ...spec.env }, timeout: 15000, maxBuffer: 5 * 1024 * 1024 },
     (error, stdout, stderr) => {
       if (error) {
@@ -641,8 +570,7 @@ app.post("/api/sandboxes/:id/query", (req, res) => {
       }
       const { columns, rows } = client.parse(stdout);
       res.json({ success: true, columns, rows });
-    }
-  );
+    });
 });
 
 app.get("/api/sandboxes/:id/export", (req, res) => {
@@ -650,9 +578,7 @@ app.get("/api/sandboxes/:id/export", (req, res) => {
   if (!s || !requireDatabase(s, res)) return;
 
   const spec = ENGINES[s.engine].client.dump(s);
-  execFile(
-    spec.cmd,
-    spec.args,
+  execFile(spec.cmd, spec.args,
     { env: { ...process.env, ...spec.env }, timeout: 120000, maxBuffer: 512 * 1024 * 1024 },
     (error, stdout, stderr) => {
       if (error) {
@@ -661,8 +587,7 @@ app.get("/api/sandboxes/:id/export", (req, res) => {
       res.setHeader("Content-Type", "application/sql");
       res.setHeader("Content-Disposition", `attachment; filename="${s.database}.sql"`);
       res.send(stdout);
-    }
-  );
+    });
 });
 
 app.post("/api/sandboxes/:id/extend", (req, res) => {
@@ -699,15 +624,12 @@ app.post("/api/sandboxes/:id/bandwidth", (req, res) => {
   if (!s) return;
 
   const raw = req.body?.mbit ?? null;
-  const value = raw === null ? null : Number(raw);
+  const value = raw === null ? null : Math.round(Number(raw));
   if (value !== null && (!Number.isFinite(value) || value < 1 || value > MAX_MBIT)) {
-    return res.status(400).json({
-      success: false,
-      error: `Bandwidth must be 1 to ${MAX_MBIT} Mbit/s, or null for unlimited`
-    });
+    return res.status(400).json({ success: false, error: `Bandwidth must be 1 to ${MAX_MBIT} Mbit/s, or null for unlimited` });
   }
   try {
-    applyBandwidth(s, value === null ? null : Math.round(value));
+    applyBandwidth(s, value);
   } catch (e) {
     return res.status(500).json({ success: false, error: e.message });
   }
@@ -731,20 +653,29 @@ app.post("/api/sandboxes/:id/stop", (req, res) => {
 
 /* ---------- startup ---------- */
 
-try {
-  const killed = cleanupLeftovers();
-  if (killed) console.log(`[KESTREL] Stopped ${killed} leftover processes from a previous run`);
-} catch (e) {
-  console.error("[KESTREL] Leftover cleanup failed:", e.message);
+function startup() {
+  try {
+    priv(["setup"]);
+  } catch (e) {
+    console.error(`[KESTREL] privileged helper unavailable: ${e.message}`);
+    console.error("[KESTREL] install it once with: ./scripts/install-priv.sh");
+    process.exit(1);
+  }
+  const killed = priv(["cleanup"]);
+  console.log(`[KESTREL] bridge ${BRIDGE} ready; cleared ${killed} leftover processes`);
 }
 
-try {
-  ensureBridge();
-  console.log(`[KESTREL] Bridge ${BRIDGE} ready on ${GATEWAY}/24`);
-} catch (e) {
-  console.error("[KESTREL] Network setup failed:", e.message);
+startup();
+setInterval(tick, TICK_MS);
+
+// Sandboxes belong to this backend session. Stopping the backend stops them.
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    try { priv(["cleanup"]); } catch {}
+    process.exit(0);
+  });
 }
 
 app.listen(PORT, "127.0.0.1", () => {
-  console.log(`KESTREL API: http://127.0.0.1:${PORT}`);
+  console.log(`KESTREL API: http://127.0.0.1:${PORT} (running as ${os.userInfo().username})`);
 });

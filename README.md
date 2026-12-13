@@ -66,10 +66,16 @@ Build the images. This downloads the official images once, then trims them:
 ./scripts/build-images.sh
 ~~~
 
-Start the backend in terminal 1. It needs root for namespaces and cgroups:
+Install the privileged helper once. This is the only step that asks for your sudo password:
 
 ~~~bash
-cd backend && sudo $(which node) server.js
+./scripts/install-priv.sh
+~~~
+
+Start the backend in terminal 1. It runs as your user:
+
+~~~bash
+cd backend && node server.js
 ~~~
 
 Start the dashboard in terminal 2:
@@ -101,7 +107,7 @@ API: `POST /api/sandboxes` with a body such as `{"name":"web1","engine":"python"
 
 - **No persistence.** Stopping a sandbox, or restarting the backend, deletes its data. Export first if you need it.
 - **Connection strings change** when a sandbox is created, because each one gets a new random login and password.
-- **One machine only.** The backend runs as root, and it stops every sandbox when it restarts.
+- **One machine only.** Only a small helper runs as root, and stopping the backend stops every sandbox.
 - **Not secure.** Root plus `chroot` is not a security boundary. Passwords are stored and shown in plain text. Do not expose the API beyond localhost.
 - **Windows access goes through WSL.** Sandboxes listen on `127.0.0.1` ports, which WSL forwards to Windows.
 - **Bandwidth was measured on the Python sandbox only.**

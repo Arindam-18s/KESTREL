@@ -136,6 +136,15 @@ def check_build():
             "mkdir -p build && gcc -Wall -Wextra -std=gnu11 src/main.c -o build/kestrel")
 
 
+def check_priv():
+    installed = Path("/usr/local/lib/kestrel/kestrel-priv").exists()
+    rule = Path("/etc/sudoers.d/kestrel").exists()
+    if installed and rule:
+        add("PASS", "privileged helper", "installed, sudo rule present")
+    else:
+        add("FAIL", "privileged helper", "not installed", "./scripts/install-priv.sh")
+
+
 def check_images():
     for engine, files in IMAGES.items():
         root = ROOT / "images" / engine / "rootfs"
@@ -161,12 +170,12 @@ def check_backend():
             health = json.load(r)
     except Exception:
         add("WARN", "backend", "not running",
-            "cd backend && sudo $(which node) server.js")
+            "cd backend && node server.js")
         return False
     add("PASS", "backend", "running on 127.0.0.1:3001")
-    if not health.get("runtime"):
-        add("FAIL", "backend runtime", "backend cannot see build/kestrel",
-            "build the runtime first, then restart the backend")
+    if not health.get("helper"):
+        add("FAIL", "backend helper", "backend cannot see the privileged helper",
+            "./scripts/install-priv.sh")
     return True
 
 
@@ -208,6 +217,7 @@ def main():
     check_cgroups()
     check_tools()
     check_build()
+    check_priv()
     check_images()
     check_network()
     backend_up = check_backend()

@@ -125,7 +125,7 @@ export default function App() {
         <div style={{ padding: "0 28px 48px" }}>
           {!online && (
             <p style={{ color: T.red, marginTop: 20 }}>
-              Cannot reach the backend on port 3001. Start it in terminal 1 with: cd backend &amp;&amp; sudo $(which node) server.js
+              Cannot reach the backend on port 3001. Start it in terminal 1 with: cd backend &amp;&amp; node server.js
             </p>
           )}
 
