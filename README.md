@@ -6,6 +6,31 @@ KESTREL creates disposable, isolated sandboxes for MySQL, Python, and Node.js. E
 
 It was built to show how containers work at the Linux kernel level. It is not a production runtime.
 
+## The System At a Glance
+    
+<img width="1002" height="507" alt="image" src="https://github.com/user-attachments/assets/82703ca7-20c5-456b-94ad-fffaf7f45135" />
+
+- **Dashboard : the banner, the environment list, and the New environment entry point.**
+
+<img width="1125" height="395" alt="image" src="https://github.com/user-attachments/assets/576196af-7474-4a26-88da-7c0252372151" />
+
+- **Figure: Spinning a Container Sandbox**
+
+<img width="1125" height="523" alt="image" src="https://github.com/user-attachments/assets/ca5ea678-1eb5-48d9-b77a-e12deac1fb86" />
+
+- **Figure: A container Sandbox is Getting Ready and Running**
+
+<img width="490" height="398" alt="image" src="https://github.com/user-attachments/assets/937f40cb-4d8b-42c9-847c-3b8d46ded480" />
+<img width="506" height="405" alt="image" src="https://github.com/user-attachments/assets/cda26640-22ff-4c2f-ba30-d179edf23b46" />
+<img width="489" height="348" alt="image" src="https://github.com/user-attachments/assets/7e71d178-ff49-46a4-897f-c34283905a44" />
+<img width="506" height="351" alt="image" src="https://github.com/user-attachments/assets/687fc247-0453-4b80-8114-1e406b82fe80" />
+
+- **Figure : Connection panel of a MySQL sandbox showing the JDBC, JavaScript, and Spring Boot strings with copy buttons.**
+
+<img width="1919" height="912" alt="image" src="https://github.com/user-attachments/assets/21da8214-ad98-47aa-a217-6446b8537969" />
+
+- **Figure : Python data workbench - code editor, output with the saved script name, the file list, plots and Bring Your Own Code Mechanism written to the user's folder.**
+
 ## What it does
 
 - **Isolation:** each sandbox gets its own PID, hostname, mount, and network namespace.
@@ -16,6 +41,10 @@ It was built to show how containers work at the Linux kernel level. It is not a 
 - **Expiry:** sandboxes stop automatically after 5 minutes to 4 hours. They can be extended, up to 4 hours total.
 - **Seeded MySQL:** MySQL 8.0 sandboxes load a template (`shop` or `blog`), accept SQL, export to `.sql`, and reset to the template.
 - **Connection strings:** each sandbox shows a JDBC string and a JavaScript string, reachable from Windows apps on `127.0.0.1`.
+- **Architecture Overview:**
+  
+  &emsp; &emsp; &emsp; &emsp; &emsp; &emsp; &emsp; &emsp; &emsp; <img width="685" height="538" alt="image" src="https://github.com/user-attachments/assets/18a8c918-1f79-4781-a5e4-5027d03f1f41" />
+
 
 ## Engines
 
